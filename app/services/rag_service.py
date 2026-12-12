@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import AsyncIterator
+
+from app.cache.redis_cache import CacheBackend
+from app.core.config import Settings
+from app.core.exceptions import PromptInjectionDetectedError
+from app.generation.citations import build_citations, verify_citations
+from app.generation.llm import LLMClient
+from app.generation.prompts import (
+    CITATION_SYSTEM_PROMPT,
+    IDK_FALLBACK_ANSWER,
+    build_user_prompt,
+)
+from app.guardrails.injection import PromptInjectionFilter
+from app.guardrails.pii import PIIRedactor
+from app.retrieval.service import RetrievalService
+from app.schemas.query import (
+    GuardrailReport,
+    LatencyBreakdown,
+    QueryRequest,
+    QueryResponse,
+    RetrievedChunk,
+)
+
+
+def _format_sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+class RagService:
+    """End-to-end Enterprise RAG orchestrator with guardrails, Redis cache, hybrid retrieval, and SSE."""
+
+    def __init__(
+        self,
+        *,
+        retrieval: RetrievalService,
+        llm: LLMClient,
+        cache: CacheBackend,
+        injection_filter: PromptInjectionFilter,
+        pii_redactor: PIIRedactor,
+        settings: Settings,
+    ) -> None:
+        self._retrieval = retrieval
+        self._llm = llm
+        self._cache = cache
+        self._injection = injection_filter
+        self._pii = pii_redactor
+        self._settings = settings
+
+    def _apply_query_guardrails(self, question: str) -> tuple[str, GuardrailReport]:
+        report = GuardrailReport()
+        if self._settings.enable_prompt_injection_filter:
+            check = self._injection.inspect_query(question)
+            if check.flagged:
+                report.injection_flagged = True
+                report.injection_rules = check.matched_rules
+                if self._settings.block_on_injection:
+                    raise PromptInjectionDetectedError(
+                        "Query blocked by prompt-injection guardrail.",
+                        matched_rules=check.matched_rules,
+                    )
+
+        cleaned_question = question
+        if self._settings.enable_pii_redaction:
+            pii_res = self._pii.redact(question)
+            cleaned_question = pii_res.redacted_text
+            report.pii_redacted_query = pii_res.counts_by_type
+
+        return cleaned_question, report
+
+    def _apply_context_guardrails(
+        self,
+        chunks: list[RetrievedChunk],
+        report: GuardrailReport,
+    ) -> list[RetrievedChunk]:
+        working = chunks
+        if self._settings.enable_prompt_injection_filter:
+            working, sanitized_count = self._injection.sanitize_chunks(working)
+            report.context_sanitized_chunks = sanitized_count
+
+        if self._settings.enable_pii_redaction and self._settings.redact_pii_before_llm:
+            redacted_chunks: list[RetrievedChunk] = []
+            ctx_counts: dict[str, int] = {}
+            for chunk in working:
+                pii_res = self._pii.redact(chunk.content)
+                for k, v in pii_res.counts_by_type.items():
+                    ctx_counts[k] = ctx_counts.get(k, 0) + v
+                updated = chunk.model_copy()
+                updated.content = pii_res.redacted_text
+                redacted_chunks.append(updated)
+            report.pii_redacted_context = ctx_counts
+            working = redacted_chunks
+
+        return working
+
+    async def answer(self, request: QueryRequest) -> QueryResponse:
+        t_start = time.perf_counter()
+        cleaned_question, guardrails = self._apply_query_guardrails(request.question)
+
+        corpus_version = self._cache.get_corpus_version()
+        cache_key = self._cache.make_query_key(
+            corpus_version=corpus_version,
+            mode=request.mode.value,
+            top_k=request.top_k,
+            query=cleaned_question,
+            document_ids=request.document_ids,
+        )
+
+        if request.use_cache:
+            cached = self._cache.get_json(cache_key)
+            if cached is not None:
+                resp = QueryResponse.model_validate(cached)
+                resp.cache_hit = True
+                resp.latency.total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                return resp
+
+        retrieval_res = self._retrieval.retrieve(
+            cleaned_question,
+            mode=request.mode,
+            top_k=request.top_k,
+            document_ids=request.document_ids,
+        )
+
+        chunks = retrieval_res.chunks
+        if not chunks or chunks[0].final_score < self._settings.min_relevance_score:
+            total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            resp = QueryResponse(
+                answer=IDK_FALLBACK_ANSWER,
+                grounded=False,
+                citations=[],
+                used_citation_indices=[],
+                mode=request.mode,
+                cache_hit=False,
+                corpus_version=corpus_version,
+                latency=LatencyBreakdown(
+                    retrieval_ms=round(retrieval_res.retrieval_ms, 2),
+                    rerank_ms=round(retrieval_res.rerank_ms, 2),
+                    generation_ms=0.0,
+                    total_ms=total_ms,
+                ),
+                guardrails=guardrails,
+            )
+            if request.use_cache:
+                self._cache.set_json(
+                    cache_key, resp.model_dump(mode="json"), self._settings.cache_ttl_seconds
+                )
+            return resp
+
+        safe_chunks = self._apply_context_guardrails(chunks, guardrails)
+        user_prompt = build_user_prompt(cleaned_question, safe_chunks)
+
+        t_gen = time.perf_counter()
+        raw_answer = await self._llm.generate(
+            system_prompt=CITATION_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+        )
+        generation_ms = (time.perf_counter() - t_gen) * 1000.0
+
+        verified = verify_citations(raw_answer, safe_chunks)
+        total_ms = (time.perf_counter() - t_start) * 1000.0
+
+        resp = QueryResponse(
+            answer=verified.answer,
+            grounded=verified.grounded,
+            citations=verified.citations,
+            used_citation_indices=verified.used_indices,
+            mode=request.mode,
+            cache_hit=False,
+            corpus_version=corpus_version,
+            latency=LatencyBreakdown(
+                retrieval_ms=round(retrieval_res.retrieval_ms, 2),
+                rerank_ms=round(retrieval_res.rerank_ms, 2),
+                generation_ms=round(generation_ms, 2),
+                total_ms=round(total_ms, 2),
+            ),
+            guardrails=guardrails,
+        )
+        if request.use_cache:
+            self._cache.set_json(
+                cache_key, resp.model_dump(mode="json"), self._settings.cache_ttl_seconds
+            )
+        return resp
+
+    async def stream_answer(self, request: QueryRequest) -> AsyncIterator[str]:
+        """Yield Server-Sent Events (metadata, token*, done | error) for a RAG query."""
+        t_start = time.perf_counter()
+        try:
+            cleaned_question, guardrails = self._apply_query_guardrails(request.question)
+        except PromptInjectionDetectedError as exc:
+            yield _format_sse(
+                "error",
+                {"error": exc.error_code, "message": str(exc), "rules": exc.matched_rules},
+            )
+            return
+
+        corpus_version = self._cache.get_corpus_version()
+        cache_key = self._cache.make_query_key(
+            corpus_version=corpus_version,
+            mode=request.mode.value,
+            top_k=request.top_k,
+            query=cleaned_question,
+            document_ids=request.document_ids,
+        )
+
+        if request.use_cache:
+            cached = self._cache.get_json(cache_key)
+            if cached is not None:
+                resp = QueryResponse.model_validate(cached)
+                resp.cache_hit = True
+                yield _format_sse(
+                    "metadata",
+                    {
+                        "cache_hit": True,
+                        "corpus_version": corpus_version,
+                        "mode": request.mode.value,
+                        "citations": [c.model_dump(mode="json") for c in resp.citations],
+                        "guardrails": resp.guardrails.model_dump(mode="json"),
+                    },
+                )
+                for chunk_tok in resp.answer.split(" "):
+                    yield _format_sse("token", {"text": chunk_tok + " "})
+                resp.latency.total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                yield _format_sse("done", resp.model_dump(mode="json"))
+                return
+
+        retrieval_res = self._retrieval.retrieve(
+            cleaned_question,
+            mode=request.mode,
+            top_k=request.top_k,
+            document_ids=request.document_ids,
+        )
+        chunks = retrieval_res.chunks
+
+        if not chunks or chunks[0].final_score < self._settings.min_relevance_score:
+            yield _format_sse(
+                "metadata",
+                {
+                    "cache_hit": False,
+                    "corpus_version": corpus_version,
+                    "mode": request.mode.value,
+                    "citations": [],
+                    "guardrails": guardrails.model_dump(mode="json"),
+                },
+            )
+            yield _format_sse("token", {"text": IDK_FALLBACK_ANSWER})
+            total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            resp = QueryResponse(
+                answer=IDK_FALLBACK_ANSWER,
+                grounded=False,
+                citations=[],
+                used_citation_indices=[],
+                mode=request.mode,
+                cache_hit=False,
+                corpus_version=corpus_version,
+                latency=LatencyBreakdown(
+                    retrieval_ms=round(retrieval_res.retrieval_ms, 2),
+                    rerank_ms=round(retrieval_res.rerank_ms, 2),
+                    generation_ms=0.0,
+                    total_ms=total_ms,
+                ),
+                guardrails=guardrails,
+            )
+            if request.use_cache:
+                self._cache.set_json(
+                    cache_key, resp.model_dump(mode="json"), self._settings.cache_ttl_seconds
+                )
+            yield _format_sse("done", resp.model_dump(mode="json"))
+            return
+
+        safe_chunks = self._apply_context_guardrails(chunks, guardrails)
+        pre_citations = build_citations(safe_chunks)
+        yield _format_sse(
+            "metadata",
+            {
+                "cache_hit": False,
+                "corpus_version": corpus_version,
+                "mode": request.mode.value,
+                "citations": [c.model_dump(mode="json") for c in pre_citations],
+                "guardrails": guardrails.model_dump(mode="json"),
+            },
+        )
+
+        user_prompt = build_user_prompt(cleaned_question, safe_chunks)
+        t_gen = time.perf_counter()
+        collected: list[str] = []
+        async for token in self._llm.stream(
+            system_prompt=CITATION_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+        ):
+            collected.append(token)
+            yield _format_sse("token", {"text": token})
+        generation_ms = (time.perf_counter() - t_gen) * 1000.0
+
+        verified = verify_citations("".join(collected), safe_chunks)
+        total_ms = (time.perf_counter() - t_start) * 1000.0
+        resp = QueryResponse(
+            answer=verified.answer,
+            grounded=verified.grounded,
+            citations=verified.citations,
+            used_citation_indices=verified.used_indices,
+            mode=request.mode,
+            cache_hit=False,
+            corpus_version=corpus_version,
+            latency=LatencyBreakdown(
+                retrieval_ms=round(retrieval_res.retrieval_ms, 2),
+                rerank_ms=round(retrieval_res.rerank_ms, 2),
+                generation_ms=round(generation_ms, 2),
+                total_ms=round(total_ms, 2),
+            ),
+            guardrails=guardrails,
+        )
+        if request.use_cache:
+            self._cache.set_json(
+                cache_key, resp.model_dump(mode="json"), self._settings.cache_ttl_seconds
+            )
+        yield _format_sse("done", resp.model_dump(mode="json"))
