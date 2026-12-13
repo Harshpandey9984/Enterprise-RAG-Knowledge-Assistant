@@ -752,6 +752,45 @@
 
     .answer-placeholder { color: var(--muted); }
 
+    .export-bar {
+      display: none;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 7px;
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.02);
+      border: 1px solid var(--border);
+    }
+    .export-bar.visible { display: flex; }
+    .export-label {
+      font-family: var(--font-mono);
+      font-size: 0.69rem;
+      color: var(--muted);
+      margin-right: 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }
+    .export-btn {
+      background: var(--surface-2);
+      color: var(--white);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-family: var(--font-mono);
+      font-size: 0.71rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.18s ease;
+    }
+    .export-btn:hover:not(:disabled) {
+      border-color: var(--orange);
+      background: rgba(245, 99, 16, 0.16);
+      color: var(--white);
+    }
+    .export-btn:disabled { opacity: 0.5; cursor: wait; }
+
     .cite-ref {
       display: inline-flex;
       align-items: center;
@@ -1047,6 +1086,15 @@
         </div>
 
         <div class="meta-badges" id="metaBadges"></div>
+        <div class="export-bar" id="exportBar">
+          <span class="export-label">Export Response:</span>
+          <button type="button" class="export-btn" id="copyBtn">Copy</button>
+          <button type="button" class="export-btn" data-export="pdf">PDF</button>
+          <button type="button" class="export-btn" data-export="docx">Word (.docx)</button>
+          <button type="button" class="export-btn" data-export="md">Markdown (.md)</button>
+          <button type="button" class="export-btn" data-export="txt">Text (.txt)</button>
+          <button type="button" class="export-btn" data-export="json">JSON</button>
+        </div>
         <div class="answer-box" id="answerBox"><span class="answer-placeholder">Upload a document or pick a sample prompt above to stream a grounded answer with numbered citations [1], [2].</span></div>
         <div class="citations-grid" id="citationsList"></div>
       </section>
@@ -1087,6 +1135,16 @@
     let cacheEnabled = true;
     let selectedDocIds = new Set();
     let chatHistory = [];
+    let lastExportPayload = null;
+    let lastWarmupAt = 0;
+
+    questionInput.addEventListener('focus', () => {
+      const now = Date.now();
+      if (now - lastWarmupAt > 60000) {
+        lastWarmupAt = now;
+        fetch('/health').catch(() => {});
+      }
+    });
 
     // Build 28 animated equalizer bars
     for (let i = 0; i < 28; i++) {
@@ -1344,6 +1402,9 @@
       }
     };
 
+    const exportBar = document.getElementById('exportBar');
+    const copyBtn = document.getElementById('copyBtn');
+
     function renderResult(resp, askedQuestion) {
       const l = resp.latency || {};
       latencyClock.textContent = `${(l.total_ms ?? 0).toFixed(2)} ms`;
@@ -1357,6 +1418,14 @@
 
       if (resp.answer) {
         answerBox.innerHTML = formatAnswerWithClickableCitations(resp.answer);
+        lastExportPayload = {
+          question: askedQuestion || questionInput.value.trim() || 'Query',
+          answer: resp.answer,
+          answer_source: resp.answer_source || 'rag',
+          mode: resp.mode || selectedMode,
+          citations: resp.citations || [],
+        };
+        exportBar.classList.add('visible');
         if (askedQuestion && resp.answer_source === 'general_llm') {
           chatHistory.push({ role: 'user', content: askedQuestion.slice(0, 12000) });
           chatHistory.push({ role: 'assistant', content: resp.answer.slice(0, 12000) });
@@ -1400,6 +1469,8 @@
       askBtn.disabled = true;
       metaBadges.innerHTML = '';
       citationsList.innerHTML = '';
+      exportBar.classList.remove('visible');
+      lastExportPayload = null;
       answerBox.classList.add('streaming');
       answerBox.innerHTML = '<span class="answer-placeholder">Thinking &amp; retrieving context...</span>';
       answerBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -1511,6 +1582,47 @@
         e.preventDefault();
         runQuery();
       }
+    });
+
+    copyBtn.addEventListener('click', async () => {
+      if (!lastExportPayload) return;
+      try {
+        await navigator.clipboard.writeText(lastExportPayload.answer);
+        copyBtn.textContent = 'Copied!';
+        setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500);
+      } catch (_) {}
+    });
+
+    document.querySelectorAll('[data-export]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (!lastExportPayload) return;
+        const fmt = btn.dataset.export;
+        const origText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = 'Exporting...';
+        try {
+          const res = await fetch('/api/v1/export', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...lastExportPayload, format: fmt }),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `rag-response.${fmt}`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+        } catch (err) {
+          alert(`Export failed: ${err.message}`);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
+      });
     });
 
     // 4-Mode Eval Modal

@@ -211,6 +211,15 @@ class GeminiLLMClient:
         self._model = model
         self._max_tokens = max_tokens
         self._temperature = temperature
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=httpx.Timeout(90.0, connect=10.0),
+                limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+            )
+        return self._client
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -235,7 +244,11 @@ class GeminiLLMClient:
             "temperature": self._temperature,
         }
         if disable_thinking:
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+            lower = self._model.lower()
+            if "gemini-3" in lower or "gemini-4" in lower:
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
+            elif "gemini-2.5" in lower:
+                gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
         return {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": contents,
@@ -276,29 +289,29 @@ class GeminiLLMClient:
         messages: list[dict[str, str]] | None = None,
     ) -> str:
         disable_thinking = True
-        async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0)) as client:
-            for attempt in range(3):
-                payload = self._payload(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    messages=messages,
-                    disable_thinking=disable_thinking,
-                )
-                url = f"{self._BASE_URL}/models/{self._model}:generateContent"
-                resp = await client.post(url, headers=self._headers(), json=payload)
-                if resp.status_code == 400 and disable_thinking:
-                    disable_thinking = False
+        client = self._get_client()
+        for attempt in range(3):
+            payload = self._payload(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                messages=messages,
+                disable_thinking=disable_thinking,
+            )
+            url = f"{self._BASE_URL}/models/{self._model}:generateContent"
+            resp = await client.post(url, headers=self._headers(), json=payload)
+            if resp.status_code == 400 and disable_thinking:
+                disable_thinking = False
+                continue
+            if resp.status_code == 404 and attempt == 0:
+                fallback = await self._discover_fallback_model(client)
+                if fallback:
                     continue
-                if resp.status_code == 404 and attempt == 0:
-                    fallback = await self._discover_fallback_model(client)
-                    if fallback:
-                        continue
-                if resp.status_code in (429, 502, 503, 504) and attempt < 2:
-                    await asyncio.sleep(0.6 * (attempt + 1))
-                    continue
-                resp.raise_for_status()
-                data = resp.json()
-                break
+            if resp.status_code in (429, 502, 503, 504) and attempt < 2:
+                await asyncio.sleep(0.5 * (attempt + 1))
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            break
         parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
         return "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
 
@@ -310,47 +323,47 @@ class GeminiLLMClient:
         messages: list[dict[str, str]] | None = None,
     ) -> AsyncIterator[str]:
         disable_thinking = True
-        async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0)) as client:
-            for attempt in range(3):
-                payload = self._payload(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    messages=messages,
-                    disable_thinking=disable_thinking,
-                )
-                url = f"{self._BASE_URL}/models/{self._model}:streamGenerateContent?alt=sse"
-                async with client.stream(
-                    "POST",
-                    url,
-                    headers=self._headers(),
-                    json=payload,
-                ) as resp:
-                    if resp.status_code == 400 and disable_thinking:
-                        disable_thinking = False
+        client = self._get_client()
+        for attempt in range(3):
+            payload = self._payload(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                messages=messages,
+                disable_thinking=disable_thinking,
+            )
+            url = f"{self._BASE_URL}/models/{self._model}:streamGenerateContent?alt=sse"
+            async with client.stream(
+                "POST",
+                url,
+                headers=self._headers(),
+                json=payload,
+            ) as resp:
+                if resp.status_code == 400 and disable_thinking:
+                    disable_thinking = False
+                    continue
+                if resp.status_code == 404 and attempt == 0:
+                    fallback = await self._discover_fallback_model(client)
+                    if fallback:
                         continue
-                    if resp.status_code == 404 and attempt == 0:
-                        fallback = await self._discover_fallback_model(client)
-                        if fallback:
-                            continue
-                    if resp.status_code in (429, 502, 503, 504) and attempt < 2:
-                        await asyncio.sleep(0.6 * (attempt + 1))
+                if resp.status_code in (429, 502, 503, 504) and attempt < 2:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:"):
                         continue
-                    resp.raise_for_status()
-                    async for line in resp.aiter_lines():
-                        if not line.startswith("data:"):
+                    raw = line[5:].strip()
+                    if not raw:
+                        continue
+                    chunk = json.loads(raw)
+                    parts = chunk.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                    for p in parts:
+                        if p.get("thought"):
                             continue
-                        raw = line[5:].strip()
-                        if not raw:
-                            continue
-                        chunk = json.loads(raw)
-                        parts = chunk.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-                        for p in parts:
-                            if p.get("thought"):
-                                continue
-                            text = p.get("text")
-                            if text:
-                                yield text
-                    return
+                        text = p.get("text")
+                        if text:
+                            yield text
+                return
 
 
 _BLOCK_RE = re.compile(

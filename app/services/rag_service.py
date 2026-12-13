@@ -146,7 +146,13 @@ class RagService:
         )
 
         chunks = retrieval_res.chunks
-        if not chunks or chunks[0].final_score < self._settings.min_relevance_score:
+        use_hybrid_chat = request.general_fallback and self._llm.supports_general_chat
+        rag_threshold = (
+            max(self._settings.min_relevance_score, 0.25)
+            if (use_hybrid_chat and not request.document_ids)
+            else self._settings.min_relevance_score
+        )
+        if not chunks or chunks[0].final_score < rag_threshold:
             if request.general_fallback:
                 t_gen = time.perf_counter()
                 try:
@@ -329,8 +335,14 @@ class RagService:
             )
         )
         chunks = retrieval_res.chunks
+        use_hybrid_chat = request.general_fallback and self._llm.supports_general_chat
+        rag_threshold = (
+            max(self._settings.min_relevance_score, 0.25)
+            if (use_hybrid_chat and not request.document_ids)
+            else self._settings.min_relevance_score
+        )
 
-        if not chunks or chunks[0].final_score < self._settings.min_relevance_score:
+        if not chunks or chunks[0].final_score < rag_threshold:
             if request.general_fallback:
                 yield _format_sse(
                     "metadata",

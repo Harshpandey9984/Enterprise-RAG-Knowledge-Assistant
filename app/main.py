@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.deps import AppContainer
 from app.api.routes import documents, health, query
 from app.api.routes import eval as eval_routes
+from app.api.routes import export as export_routes
 from app.cache.redis_cache import CacheBackend, InMemoryCacheBackend, RedisCacheBackend
 from app.core.config import Settings, get_settings
 from app.core.exceptions import RagError
@@ -193,6 +194,7 @@ def create_app(
     app.include_router(documents.router, prefix=resolved_settings.api_prefix)
     app.include_router(query.router, prefix=resolved_settings.api_prefix)
     app.include_router(eval_routes.router, prefix=resolved_settings.api_prefix)
+    app.include_router(export_routes.router, prefix=resolved_settings.api_prefix)
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
