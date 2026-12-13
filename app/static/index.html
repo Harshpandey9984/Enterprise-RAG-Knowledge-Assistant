@@ -1401,7 +1401,8 @@
       metaBadges.innerHTML = '';
       citationsList.innerHTML = '';
       answerBox.classList.add('streaming');
-      answerBox.textContent = '';
+      answerBox.innerHTML = '<span class="answer-placeholder">Thinking &amp; retrieving context...</span>';
+      answerBox.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       waveTrack.classList.remove('done');
       waveTrack.classList.add('active');
       streamStateLabel.textContent = 'Retrieving & Reranking';
@@ -1442,9 +1443,18 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
           });
+          if (!res.ok) {
+            const errText = await res.text();
+            waveTrack.classList.remove('active');
+            streamStateLabel.textContent = 'Request Error';
+            setPipelineStep('');
+            answerBox.textContent = `Error (${res.status}): ${errText}`;
+            return;
+          }
           const reader = res.body.getReader();
           const decoder = new TextDecoder();
           let buffer = '';
+          let firstToken = true;
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
@@ -1464,14 +1474,18 @@
                   : (data.cache_hit ? 'Streaming Cached Answer' : 'Streaming Citations');
               } else if (event === 'token') {
                 setPipelineStep('stepCite');
+                if (firstToken) {
+                  answerBox.textContent = '';
+                  firstToken = false;
+                }
                 answerBox.textContent += data.text;
               } else if (event === 'done') {
                 renderResult(data, question);
               } else if (event === 'error') {
                 waveTrack.classList.remove('active');
-                streamStateLabel.textContent = 'Guardrail Blocked';
+                streamStateLabel.textContent = 'Error';
                 setPipelineStep('');
-                answerBox.textContent = `Blocked: ${data.message}`;
+                answerBox.textContent = `Error: ${data.message}`;
               }
             }
           }
