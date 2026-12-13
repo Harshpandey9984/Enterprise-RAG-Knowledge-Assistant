@@ -42,8 +42,8 @@ class Settings(BaseSettings):
     preload_models: bool = False
 
     # Chunking & Hybrid Retrieval
-    chunk_size_chars: int = Field(default=1000, ge=200, le=8000)
-    chunk_overlap_chars: int = Field(default=180, ge=0, le=1000)
+    chunk_size_chars: int = Field(default=500, ge=200, le=8000)
+    chunk_overlap_chars: int = Field(default=80, ge=0, le=1000)
     rrf_k: int = Field(default=60, ge=1)
     candidate_top_k: int = Field(default=20, ge=5, le=100)
     final_top_k: int = Field(default=5, ge=1, le=20)

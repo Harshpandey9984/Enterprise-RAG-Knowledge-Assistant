@@ -91,6 +91,11 @@ class ExtractiveFallbackLLM:
         min_hits = 2 if len(q_tokens) >= 4 else 1
         scored_sentences: list[tuple[float, str, str]] = []
         for idx_str, body in blocks:
+            block_tokens = set(_TOKEN_RE.findall(body.lower()))
+            block_hits = len(q_tokens & block_tokens)
+            if block_hits < min_hits:
+                continue
+            block_overlap = block_hits / max(len(q_tokens), 1)
             sentences = re.split(r"(?<=[.!?])\s+", body.strip())
             for sent in sentences:
                 s = sent.strip()
@@ -98,9 +103,9 @@ class ExtractiveFallbackLLM:
                     continue
                 s_tokens = set(_TOKEN_RE.findall(s.lower()))
                 hits = len(q_tokens & s_tokens)
-                overlap = hits / max(len(q_tokens), 1)
-                if hits >= min_hits and overlap >= 0.25:
-                    scored_sentences.append((overlap, idx_str, s))
+                if hits >= 1:
+                    sent_overlap = hits / max(len(q_tokens), 1)
+                    scored_sentences.append((sent_overlap + 0.25 * block_overlap, idx_str, s))
 
         if not scored_sentences:
             return IDK_FALLBACK_ANSWER
