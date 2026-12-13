@@ -1,0 +1,49 @@
+version: "1"
+
+services:
+  - type: web
+    name: enterprise-rag-assistant
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: DATABASE_URL
+        fromDatabase:
+          name: enterprise-rag-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: enterprise-rag-cache
+          property: connectionString
+      # Free tier (512 MB RAM) uses lightweight hash + lexical backends (<120 MB RAM).
+      # On Starter/Standard (>=2 GB RAM), switch to sentence_transformers + cross_encoder.
+      - key: EMBEDDING_BACKEND
+        value: hash
+      - key: RERANKER_BACKEND
+        value: lexical
+      - key: PRELOAD_MODELS
+        value: "false"
+      - key: ANTHROPIC_API_KEY
+        sync: false
+
+  - type: keyvalue
+    name: enterprise-rag-cache
+    plan: free
+    region: oregon
+    maxmemoryPolicy: allkeys-lru
+
+databases:
+  - name: enterprise-rag-db
+    databaseName: rag_db
+    user: rag_user
+    plan: free
+    region: oregon
+    postgresMajorVersion: "16"

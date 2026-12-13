@@ -108,7 +108,18 @@ Once running:
 - Swagger / OpenAPI Docs: `http://localhost:8000/docs`
 - Seed sample documents: `python -m scripts.seed_sample_docs --base-url http://localhost:8000`
 
-### 2. Local Development & Testing
+### 2. Deploy to Render (1-Click Blueprint)
+
+This repository includes a [`render.yaml`](render.yaml) Blueprint provisioning:
+- **Docker Web Service** (`enterprise-rag-assistant`) with `/health` check and dynamic `$PORT` binding
+- **Render Postgres 16** (`enterprise-rag-db`) with `pgvector` enabled automatically on startup
+- **Render Key Value / Redis** (`enterprise-rag-cache`) for corpus-versioned caching
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/Harshpandey9984/Enterprise-RAG-Knowledge-Assistant)
+
+> **Note on Render Plans**: The default Blueprint uses `plan: free` with `EMBEDDING_BACKEND=hash` and `RERANKER_BACKEND=lexical` so the service fits within Render's 512 MB Free tier RAM. On a `standard` (`>= 2 GB RAM`) instance, set `EMBEDDING_BACKEND=sentence_transformers` and `RERANKER_BACKEND=cross_encoder` in the Render Environment tab, and optionally add your `ANTHROPIC_API_KEY`.
+
+### 3. Local Development & Testing
 
 ```bash
 python -m venv .venv
