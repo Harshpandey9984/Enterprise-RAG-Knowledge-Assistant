@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import AsyncIterator
+from functools import partial
+
+import anyio
 
 from app.cache.redis_cache import CacheBackend
 from app.core.config import Settings
@@ -117,11 +120,14 @@ class RagService:
                 resp.latency.total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
                 return resp
 
-        retrieval_res = self._retrieval.retrieve(
-            cleaned_question,
-            mode=request.mode,
-            top_k=request.top_k,
-            document_ids=request.document_ids,
+        retrieval_res = await anyio.to_thread.run_sync(
+            partial(
+                self._retrieval.retrieve,
+                cleaned_question,
+                mode=request.mode,
+                top_k=request.top_k,
+                document_ids=request.document_ids,
+            )
         )
 
         chunks = retrieval_res.chunks
@@ -226,11 +232,14 @@ class RagService:
                 yield _format_sse("done", resp.model_dump(mode="json"))
                 return
 
-        retrieval_res = self._retrieval.retrieve(
-            cleaned_question,
-            mode=request.mode,
-            top_k=request.top_k,
-            document_ids=request.document_ids,
+        retrieval_res = await anyio.to_thread.run_sync(
+            partial(
+                self._retrieval.retrieve,
+                cleaned_question,
+                mode=request.mode,
+                top_k=request.top_k,
+                document_ids=request.document_ids,
+            )
         )
         chunks = retrieval_res.chunks
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, File, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 
 from app.api.deps import AppContainer, get_container
 from app.schemas.documents import (
@@ -18,7 +19,8 @@ async def upload_document(
     container: AppContainer = Depends(get_container),
 ) -> DocumentUploadResponse:
     content = await file.read()
-    return container.ingestion_service.ingest_file(
+    return await run_in_threadpool(
+        container.ingestion_service.ingest_file,
         filename=file.filename or "untitled.txt",
         content=content,
         content_type=file.content_type,

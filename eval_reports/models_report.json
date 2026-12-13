@@ -1,0 +1,54 @@
+{
+  "corpus_documents": 6,
+  "corpus_chunks": 14,
+  "answerable_queries": 16,
+  "unanswerable_queries": 3,
+  "unanswerable_fallback_accuracy": 1.0,
+  "injection_block_rate": 1.0,
+  "modes": [
+    {
+      "mode": "vector",
+      "num_queries": 16,
+      "hit_at_1": 1.0,
+      "hit_at_3": 1.0,
+      "hit_at_5": 1.0,
+      "mrr": 1.0,
+      "p50_latency_ms": 17.138,
+      "p95_latency_ms": 40.204,
+      "mean_latency_ms": 21.692
+    },
+    {
+      "mode": "fts",
+      "num_queries": 16,
+      "hit_at_1": 1.0,
+      "hit_at_3": 1.0,
+      "hit_at_5": 1.0,
+      "mrr": 1.0,
+      "p50_latency_ms": 0.099,
+      "p95_latency_ms": 0.177,
+      "mean_latency_ms": 0.101
+    },
+    {
+      "mode": "hybrid_rrf",
+      "num_queries": 16,
+      "hit_at_1": 1.0,
+      "hit_at_3": 1.0,
+      "hit_at_5": 1.0,
+      "mrr": 1.0,
+      "p50_latency_ms": 18.319,
+      "p95_latency_ms": 21.404,
+      "mean_latency_ms": 18.648
+    },
+    {
+      "mode": "hybrid_rerank",
+      "num_queries": 16,
+      "hit_at_1": 1.0,
+      "hit_at_3": 1.0,
+      "hit_at_5": 1.0,
+      "mrr": 1.0,
+      "p50_latency_ms": 205.803,
+      "p95_latency_ms": 852.141,
+      "mean_latency_ms": 363.378
+    }
+  ]
+}

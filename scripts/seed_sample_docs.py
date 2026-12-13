@@ -12,7 +12,7 @@ def main() -> None:
     args = parser.parse_args()
 
     is_local = "localhost" in args.base_url or "127.0.0.1" in args.base_url
-    with httpx.Client(base_url=args.base_url, timeout=60.0, trust_env=not is_local) as client:
+    with httpx.Client(base_url=args.base_url, timeout=600.0, trust_env=not is_local) as client:
         for doc in EVAL_DOCUMENTS:
             files = {"file": (doc.filename, doc.content.encode("utf-8"), "text/plain")}
             resp = client.post("/api/v1/documents", files=files)
