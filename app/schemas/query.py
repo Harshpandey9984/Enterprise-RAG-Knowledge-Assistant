@@ -54,11 +54,11 @@ class GuardrailReport(BaseModel):
 
 class ChatTurn(BaseModel):
     role: Literal["user", "assistant"]
-    content: str = Field(..., min_length=1, max_length=4000)
+    content: str = Field(..., min_length=1, max_length=32000)
 
 
 class QueryRequest(BaseModel):
-    question: str = Field(..., min_length=1, max_length=4000)
+    question: str = Field(..., min_length=1, max_length=16000)
     mode: RetrievalMode = RetrievalMode.HYBRID_RERANK
     top_k: int = Field(default=5, ge=1, le=20)
     document_ids: list[str] | None = None

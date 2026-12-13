@@ -87,7 +87,10 @@ def test_rag_general_fallback_answers_without_uploaded_docs() -> None:
         json={
             "question": "Explain Reciprocal Rank Fusion without any uploaded files.",
             "general_fallback": True,
-            "history": [{"role": "user", "content": "Contact me at alice@example.com"}],
+            "history": [
+                {"role": "user", "content": "Contact me at alice@example.com"},
+                {"role": "assistant", "content": "x" * 6000},
+            ],
         },
     )
     assert resp.status_code == 200

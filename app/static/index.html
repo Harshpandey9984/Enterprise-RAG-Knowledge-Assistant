@@ -1358,9 +1358,9 @@
       if (resp.answer) {
         answerBox.innerHTML = formatAnswerWithClickableCitations(resp.answer);
         if (askedQuestion && resp.answer_source === 'general_llm') {
-          chatHistory.push({ role: 'user', content: askedQuestion });
-          chatHistory.push({ role: 'assistant', content: resp.answer });
-          if (chatHistory.length > 12) chatHistory = chatHistory.slice(-12);
+          chatHistory.push({ role: 'user', content: askedQuestion.slice(0, 12000) });
+          chatHistory.push({ role: 'assistant', content: resp.answer.slice(0, 12000) });
+          if (chatHistory.length > 8) chatHistory = chatHistory.slice(-8);
           clearChatBtn.style.display = 'inline-flex';
         }
       }
@@ -1445,10 +1445,15 @@
           });
           if (!res.ok) {
             const errText = await res.text();
+            let errMsg = errText;
+            try {
+              const parsed = JSON.parse(errText);
+              errMsg = typeof parsed.detail === 'string' ? parsed.detail : JSON.stringify(parsed.detail || parsed);
+            } catch (_) {}
             waveTrack.classList.remove('active');
             streamStateLabel.textContent = 'Request Error';
             setPipelineStep('');
-            answerBox.textContent = `Error (${res.status}): ${errText}`;
+            answerBox.textContent = `Error (${res.status}): ${errMsg}`;
             return;
           }
           const reader = res.body.getReader();
