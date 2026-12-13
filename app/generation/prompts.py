@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from app.schemas.query import RetrievedChunk
 
 IDK_FALLBACK_ANSWER = (
@@ -55,3 +57,42 @@ def build_user_prompt(question: str, chunks: list[RetrievedChunk]) -> str:
         f"Question: {question}\n\n"
         "Answer (with inline numbered citations [1], [2], ... or the exact I-don't-know fallback):"
     )
+
+
+_TRAILING_EXPORT_ACTION_RE = re.compile(
+    r"""(?ix)
+    (?:[\s,;.]+(?:and(?:\s+also)?|then|also|plus)?[\s,;.]+|\s+)
+    (?:please\s+)?
+    (?:convert|export|save|download|turn|format|output)
+    (?:\s+(?:it|this|that|the\s+(?:answer|response|output|result|roadmap|notes|summary|file)))?
+    \s+(?:in(?:to)?|to|as)\s+
+    (?:a\s+|an\s+|the\s+)?
+    (?:pdf|word|docx?|ms\s+word|markdown|md|plain\s*text|txt|json)
+    (?:\s+(?:file|document|doc|format))?
+    \s*[.!?]*\s*$
+    """
+)
+
+_TRAILING_EXPORT_FORMAT_RE = re.compile(
+    r"""(?ix)
+    (?:[\s,;]+(?:and(?:\s+also)?)?[\s,;]+|\s+)
+    (?:in(?:to)?|as)\s+
+    (?:a\s+|an\s+|the\s+)?
+    (?:pdf|word|docx?|ms\s+word|markdown|plain\s*text|json)\s+
+    (?:file|document|doc|format)
+    \s*[.!?]*\s*$
+    """
+)
+
+
+def strip_export_command_clauses(question: str) -> str:
+    """Remove trailing file-export instructions before sending a query to the LLM.
+
+    The UI triggers `/api/v1/export` automatically from the raw prompt, so keeping
+    phrases like 'and also convert it into the pdf file' out of the LLM prompt
+    prevents models from replying with manual Ctrl+P / converter instructions.
+    """
+    stripped = _TRAILING_EXPORT_ACTION_RE.sub("", question).strip(" ,;.")
+    if stripped == question.strip(" ,;."):
+        stripped = _TRAILING_EXPORT_FORMAT_RE.sub("", question).strip(" ,;.")
+    return stripped if len(stripped) >= 3 else question

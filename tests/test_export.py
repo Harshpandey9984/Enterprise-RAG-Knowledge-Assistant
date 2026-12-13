@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import zipfile
 
+from app.generation.prompts import strip_export_command_clauses
 from app.schemas.query import Citation
 from fastapi.testclient import TestClient
 
@@ -58,3 +59,22 @@ def test_export_endpoints_produce_valid_pdf_docx_md_txt_json(test_client: TestCl
     json_res = test_client.post("/api/v1/export", json={**payload, "format": "json"})
     assert json_res.status_code == 200
     assert json_res.json()["answer_source"] == "rag"
+
+
+def test_strip_export_command_clauses_removes_file_directives_safely() -> None:
+    assert (
+        strip_export_command_clauses(
+            "give me the Generative AI engineer 3 months roadmap according to the 2026 market standard and also .convert it into the pdf file"
+        )
+        == "give me the Generative AI engineer 3 months roadmap according to the 2026 market standard"
+    )
+    assert (
+        strip_export_command_clauses("Explain hybrid retrieval and export it as a Word document.")
+        == "Explain hybrid retrieval"
+    )
+    assert (
+        strip_export_command_clauses("Summarize SLA rules in a pdf file")
+        == "Summarize SLA rules"
+    )
+    assert strip_export_command_clauses("What is a PDF?") == "What is a PDF?"
+    assert strip_export_command_clauses("convert it to pdf") == "convert it to pdf"

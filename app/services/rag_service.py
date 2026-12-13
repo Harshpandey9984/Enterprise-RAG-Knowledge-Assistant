@@ -18,6 +18,7 @@ from app.generation.prompts import (
     HYBRID_CHAT_AND_RAG_SYSTEM_PROMPT,
     IDK_FALLBACK_ANSWER,
     build_user_prompt,
+    strip_export_command_clauses,
 )
 from app.guardrails.injection import PromptInjectionFilter
 from app.guardrails.pii import PIIRedactor
@@ -114,6 +115,7 @@ class RagService:
     async def answer(self, request: QueryRequest) -> QueryResponse:
         t_start = time.perf_counter()
         cleaned_question, guardrails = self._apply_query_guardrails(request.question)
+        model_question = strip_export_command_clauses(cleaned_question)
         safe_history = self._sanitize_history(request.history)
 
         corpus_version = self._cache.get_corpus_version()
@@ -138,7 +140,7 @@ class RagService:
         retrieval_res = await anyio.to_thread.run_sync(
             partial(
                 self._retrieval.retrieve,
-                cleaned_question,
+                model_question,
                 mode=request.mode,
                 top_k=request.top_k,
                 document_ids=request.document_ids,
@@ -158,7 +160,7 @@ class RagService:
                 try:
                     general_answer = await self._llm.generate(
                         system_prompt=GENERAL_ASSISTANT_SYSTEM_PROMPT,
-                        user_prompt=cleaned_question,
+                        user_prompt=model_question,
                         messages=safe_history,
                     )
                 except Exception as exc:
@@ -213,7 +215,7 @@ class RagService:
             return resp
 
         safe_chunks = self._apply_context_guardrails(chunks, guardrails)
-        user_prompt = build_user_prompt(cleaned_question, safe_chunks)
+        user_prompt = build_user_prompt(model_question, safe_chunks)
         use_hybrid_chat = request.general_fallback and self._llm.supports_general_chat
         sys_prompt = HYBRID_CHAT_AND_RAG_SYSTEM_PROMPT if use_hybrid_chat else CITATION_SYSTEM_PROMPT
 
@@ -291,6 +293,7 @@ class RagService:
             )
             return
 
+        model_question = strip_export_command_clauses(cleaned_question)
         safe_history = self._sanitize_history(request.history)
         corpus_version = self._cache.get_corpus_version()
         use_cache = request.use_cache and not safe_history
@@ -328,7 +331,7 @@ class RagService:
         retrieval_res = await anyio.to_thread.run_sync(
             partial(
                 self._retrieval.retrieve,
-                cleaned_question,
+                model_question,
                 mode=request.mode,
                 top_k=request.top_k,
                 document_ids=request.document_ids,
@@ -360,7 +363,7 @@ class RagService:
                 try:
                     async for token in self._llm.stream(
                         system_prompt=GENERAL_ASSISTANT_SYSTEM_PROMPT,
-                        user_prompt=cleaned_question,
+                        user_prompt=model_question,
                         messages=safe_history,
                     ):
                         collected_gen.append(token)
@@ -448,7 +451,7 @@ class RagService:
             },
         )
 
-        user_prompt = build_user_prompt(cleaned_question, safe_chunks)
+        user_prompt = build_user_prompt(model_question, safe_chunks)
         use_hybrid_chat = request.general_fallback and self._llm.supports_general_chat
         sys_prompt = HYBRID_CHAT_AND_RAG_SYSTEM_PROMPT if use_hybrid_chat else CITATION_SYSTEM_PROMPT
         t_gen = time.perf_counter()
