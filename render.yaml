@@ -32,13 +32,14 @@ services:
       - key: PRELOAD_MODELS
         value: "false"
       - key: ANTHROPIC_API_KEY
-        sync: false
+        value: ""
 
   - type: keyvalue
     name: enterprise-rag-cache
     plan: free
     region: oregon
     maxmemoryPolicy: allkeys-lru
+    ipAllowList: []
 
 databases:
   - name: enterprise-rag-db
