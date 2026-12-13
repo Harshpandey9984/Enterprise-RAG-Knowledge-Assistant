@@ -194,7 +194,7 @@ class OpenAICompatibleLLMClient:
 
 
 class GeminiLLMClient:
-    """Async Google Gemini REST API client with automatic 404 model discovery."""
+    """Async Google Gemini REST API client with fast model failover on 404/429/503."""
 
     supports_general_chat = True
     _BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -203,7 +203,7 @@ class GeminiLLMClient:
         self,
         *,
         api_key: str,
-        model: str = "gemini-3.8-flash",
+        model: str = "gemini-3.5-flash-lite",
         max_tokens: int = 1024,
         temperature: float = 0.2,
     ) -> None:
@@ -212,11 +212,12 @@ class GeminiLLMClient:
         self._max_tokens = max_tokens
         self._temperature = temperature
         self._client: httpx.AsyncClient | None = None
+        self._discovered_models: list[str] | None = None
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
             self._client = httpx.AsyncClient(
-                timeout=httpx.Timeout(90.0, connect=10.0),
+                timeout=httpx.Timeout(60.0, connect=8.0),
                 limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
             )
         return self._client
@@ -230,6 +231,7 @@ class GeminiLLMClient:
     def _payload(
         self,
         *,
+        model_name: str,
         system_prompt: str,
         user_prompt: str,
         messages: list[dict[str, str]] | None,
@@ -244,7 +246,7 @@ class GeminiLLMClient:
             "temperature": self._temperature,
         }
         if disable_thinking:
-            lower = self._model.lower()
+            lower = model_name.lower()
             if "gemini-3" in lower or "gemini-4" in lower:
                 gen_cfg["thinkingConfig"] = {"thinkingLevel": "MINIMAL"}
             elif "gemini-2.5" in lower:
@@ -255,10 +257,12 @@ class GeminiLLMClient:
             "generationConfig": gen_cfg,
         }
 
-    async def _discover_fallback_model(self, client: httpx.AsyncClient) -> str | None:
+    async def _get_candidate_models(self, client: httpx.AsyncClient) -> list[str]:
+        if self._discovered_models is not None:
+            return self._discovered_models
         resp = await client.get(f"{self._BASE_URL}/models", headers=self._headers())
         if resp.status_code != 200:
-            return None
+            return []
         models = resp.json().get("models", [])
         candidates: list[str] = []
         for m in models:
@@ -269,17 +273,31 @@ class GeminiLLMClient:
             lower = name.lower()
             if not lower.startswith("gemini"):
                 continue
-            if any(skip in lower for skip in ("embedding", "image", "tts", "audio", "robotics", "computer")):
+            if any(
+                skip in lower
+                for skip in ("embedding", "image", "tts", "audio", "robotics", "computer", "live")
+            ):
                 continue
             candidates.append(name)
 
-        if not candidates:
-            return None
-        flash_models = [c for c in candidates if "flash" in c.lower() and "lite" not in c.lower()]
-        lite_models = [c for c in candidates if "flash" in c.lower()]
-        chosen = (flash_models or lite_models or candidates)[-1]
-        self._model = chosen
-        return chosen
+        # Rank fast low-latency Flash-Lite / Flash models first (newest first within tier)
+        lite_models = [c for c in reversed(candidates) if "flash-lite" in c.lower()]
+        flash_models = [
+            c for c in reversed(candidates) if "flash" in c.lower() and "flash-lite" not in c.lower()
+        ]
+        other_models = [c for c in reversed(candidates) if "flash" not in c.lower()]
+        ordered = [*lite_models, *flash_models, *other_models]
+        self._discovered_models = ordered
+        return ordered
+
+    async def _next_fallback_model(
+        self, client: httpx.AsyncClient, tried: set[str]
+    ) -> str | None:
+        candidates = await self._get_candidate_models(client)
+        for cand in candidates:
+            if cand not in tried:
+                return cand
+        return None
 
     async def generate(
         self,
@@ -288,30 +306,39 @@ class GeminiLLMClient:
         user_prompt: str,
         messages: list[dict[str, str]] | None = None,
     ) -> str:
-        disable_thinking = True
         client = self._get_client()
-        for attempt in range(3):
+        current_model = self._model
+        tried: set[str] = set()
+        disable_thinking = True
+
+        for _ in range(5):
+            tried.add(current_model)
             payload = self._payload(
+                model_name=current_model,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 messages=messages,
                 disable_thinking=disable_thinking,
             )
-            url = f"{self._BASE_URL}/models/{self._model}:generateContent"
+            url = f"{self._BASE_URL}/models/{current_model}:generateContent"
             resp = await client.post(url, headers=self._headers(), json=payload)
             if resp.status_code == 400 and disable_thinking:
                 disable_thinking = False
                 continue
-            if resp.status_code == 404 and attempt == 0:
-                fallback = await self._discover_fallback_model(client)
-                if fallback:
+            if resp.status_code in (404, 429, 500, 502, 503, 504):
+                nxt = await self._next_fallback_model(client, tried)
+                if nxt:
+                    current_model = nxt
+                    disable_thinking = True
                     continue
-            if resp.status_code in (429, 502, 503, 504) and attempt < 2:
-                await asyncio.sleep(0.5 * (attempt + 1))
-                continue
+                if resp.status_code in (429, 502, 503, 504):
+                    await asyncio.sleep(0.4)
+                    resp = await client.post(url, headers=self._headers(), json=payload)
             resp.raise_for_status()
+            self._model = current_model
             data = resp.json()
             break
+
         parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
         return "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
 
@@ -322,16 +349,21 @@ class GeminiLLMClient:
         user_prompt: str,
         messages: list[dict[str, str]] | None = None,
     ) -> AsyncIterator[str]:
-        disable_thinking = True
         client = self._get_client()
-        for attempt in range(3):
+        current_model = self._model
+        tried: set[str] = set()
+        disable_thinking = True
+
+        for _ in range(5):
+            tried.add(current_model)
             payload = self._payload(
+                model_name=current_model,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 messages=messages,
                 disable_thinking=disable_thinking,
             )
-            url = f"{self._BASE_URL}/models/{self._model}:streamGenerateContent?alt=sse"
+            url = f"{self._BASE_URL}/models/{current_model}:streamGenerateContent?alt=sse"
             async with client.stream(
                 "POST",
                 url,
@@ -341,14 +373,14 @@ class GeminiLLMClient:
                 if resp.status_code == 400 and disable_thinking:
                     disable_thinking = False
                     continue
-                if resp.status_code == 404 and attempt == 0:
-                    fallback = await self._discover_fallback_model(client)
-                    if fallback:
+                if resp.status_code in (404, 429, 500, 502, 503, 504):
+                    nxt = await self._next_fallback_model(client, tried)
+                    if nxt:
+                        current_model = nxt
+                        disable_thinking = True
                         continue
-                if resp.status_code in (429, 502, 503, 504) and attempt < 2:
-                    await asyncio.sleep(0.5 * (attempt + 1))
-                    continue
                 resp.raise_for_status()
+                self._model = current_model
                 async for line in resp.aiter_lines():
                     if not line.startswith("data:"):
                         continue
