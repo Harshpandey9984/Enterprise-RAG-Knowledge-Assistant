@@ -9,12 +9,13 @@ import anyio
 
 from app.cache.redis_cache import CacheBackend
 from app.core.config import Settings
-from app.core.exceptions import PromptInjectionDetectedError
-from app.generation.citations import build_citations, is_idk_response, verify_citations
+from app.core.exceptions import PromptInjectionDetectedError, UpstreamLLMError
+from app.generation.citations import build_citations, verify_citations
 from app.generation.llm import LLMClient
 from app.generation.prompts import (
     CITATION_SYSTEM_PROMPT,
     GENERAL_ASSISTANT_SYSTEM_PROMPT,
+    HYBRID_CHAT_AND_RAG_SYSTEM_PROMPT,
     IDK_FALLBACK_ANSWER,
     build_user_prompt,
 )
@@ -148,11 +149,14 @@ class RagService:
         if not chunks or chunks[0].final_score < self._settings.min_relevance_score:
             if request.general_fallback:
                 t_gen = time.perf_counter()
-                general_answer = await self._llm.generate(
-                    system_prompt=GENERAL_ASSISTANT_SYSTEM_PROMPT,
-                    user_prompt=cleaned_question,
-                    messages=safe_history,
-                )
+                try:
+                    general_answer = await self._llm.generate(
+                        system_prompt=GENERAL_ASSISTANT_SYSTEM_PROMPT,
+                        user_prompt=cleaned_question,
+                        messages=safe_history,
+                    )
+                except Exception as exc:
+                    raise UpstreamLLMError(f"LLM generation failed: {type(exc).__name__}: {exc}") from exc
                 generation_ms = (time.perf_counter() - t_gen) * 1000.0
                 total_ms = (time.perf_counter() - t_start) * 1000.0
                 resp = QueryResponse(
@@ -204,31 +208,25 @@ class RagService:
 
         safe_chunks = self._apply_context_guardrails(chunks, guardrails)
         user_prompt = build_user_prompt(cleaned_question, safe_chunks)
+        use_hybrid_chat = request.general_fallback and self._llm.supports_general_chat
+        sys_prompt = HYBRID_CHAT_AND_RAG_SYSTEM_PROMPT if use_hybrid_chat else CITATION_SYSTEM_PROMPT
 
         t_gen = time.perf_counter()
-        raw_answer = await self._llm.generate(
-            system_prompt=CITATION_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-        )
+        try:
+            raw_answer = await self._llm.generate(
+                system_prompt=sys_prompt,
+                user_prompt=user_prompt,
+                messages=safe_history if use_hybrid_chat else None,
+            )
+        except Exception as exc:
+            raise UpstreamLLMError(f"LLM generation failed: {type(exc).__name__}: {exc}") from exc
         generation_ms = (time.perf_counter() - t_gen) * 1000.0
 
         verified = verify_citations(raw_answer, safe_chunks)
-        if (
-            request.general_fallback
-            and not verified.grounded
-            and is_idk_response(verified.answer)
-            and self._llm.supports_general_chat
-        ):
-            t_gen2 = time.perf_counter()
-            general_answer = await self._llm.generate(
-                system_prompt=GENERAL_ASSISTANT_SYSTEM_PROMPT,
-                user_prompt=cleaned_question,
-                messages=safe_history,
-            )
-            generation_ms += (time.perf_counter() - t_gen2) * 1000.0
+        if use_hybrid_chat and not verified.grounded:
             total_ms = (time.perf_counter() - t_start) * 1000.0
             resp = QueryResponse(
-                answer=general_answer,
+                answer=verified.answer,
                 grounded=False,
                 answer_source="general_llm",
                 citations=[],
@@ -347,13 +345,20 @@ class RagService:
                 )
                 t_gen = time.perf_counter()
                 collected_gen: list[str] = []
-                async for token in self._llm.stream(
-                    system_prompt=GENERAL_ASSISTANT_SYSTEM_PROMPT,
-                    user_prompt=cleaned_question,
-                    messages=safe_history,
-                ):
-                    collected_gen.append(token)
-                    yield _format_sse("token", {"text": token})
+                try:
+                    async for token in self._llm.stream(
+                        system_prompt=GENERAL_ASSISTANT_SYSTEM_PROMPT,
+                        user_prompt=cleaned_question,
+                        messages=safe_history,
+                    ):
+                        collected_gen.append(token)
+                        yield _format_sse("token", {"text": token})
+                except Exception as exc:
+                    yield _format_sse(
+                        "error",
+                        {"error": "upstream_llm_error", "message": f"LLM stream failed: {exc}"},
+                    )
+                    return
                 generation_ms = (time.perf_counter() - t_gen) * 1000.0
                 total_ms = (time.perf_counter() - t_start) * 1000.0
                 resp = QueryResponse(
@@ -432,23 +437,34 @@ class RagService:
         )
 
         user_prompt = build_user_prompt(cleaned_question, safe_chunks)
+        use_hybrid_chat = request.general_fallback and self._llm.supports_general_chat
+        sys_prompt = HYBRID_CHAT_AND_RAG_SYSTEM_PROMPT if use_hybrid_chat else CITATION_SYSTEM_PROMPT
         t_gen = time.perf_counter()
         collected: list[str] = []
-        async for token in self._llm.stream(
-            system_prompt=CITATION_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-        ):
-            collected.append(token)
-            yield _format_sse("token", {"text": token})
+        try:
+            async for token in self._llm.stream(
+                system_prompt=sys_prompt,
+                user_prompt=user_prompt,
+                messages=safe_history if use_hybrid_chat else None,
+            ):
+                collected.append(token)
+                yield _format_sse("token", {"text": token})
+        except Exception as exc:
+            yield _format_sse(
+                "error",
+                {"error": "upstream_llm_error", "message": f"LLM stream failed: {exc}"},
+            )
+            return
         generation_ms = (time.perf_counter() - t_gen) * 1000.0
 
         verified = verify_citations("".join(collected), safe_chunks)
         total_ms = (time.perf_counter() - t_start) * 1000.0
+        is_general_answer = use_hybrid_chat and not verified.grounded
         resp = QueryResponse(
             answer=verified.answer,
             grounded=verified.grounded,
-            answer_source="rag" if verified.grounded else "fallback",
-            citations=verified.citations,
+            answer_source="general_llm" if is_general_answer else ("rag" if verified.grounded else "fallback"),
+            citations=[] if is_general_answer else verified.citations,
             used_citation_indices=verified.used_indices,
             mode=request.mode,
             cache_hit=False,

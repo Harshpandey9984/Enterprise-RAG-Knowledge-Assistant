@@ -42,3 +42,8 @@ class PromptInjectionDetectedError(RagError):
 class PayloadTooLargeError(RagError):
     status_code = 413
     error_code = "payload_too_large"
+
+
+class UpstreamLLMError(RagError):
+    status_code = 502
+    error_code = "upstream_llm_error"

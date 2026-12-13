@@ -48,7 +48,7 @@ class Settings(BaseSettings):
     groq_api_key: str = ""
     groq_model: str = "llama-3.3-70b-versatile"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.8-flash"
 
     # Embeddings & Reranking
     embedding_backend: Literal["sentence_transformers", "hash"] = "sentence_transformers"

@@ -194,15 +194,16 @@ class OpenAICompatibleLLMClient:
 
 
 class GeminiLLMClient:
-    """Async Google Gemini REST API client via httpx."""
+    """Async Google Gemini REST API client with automatic 404 model discovery."""
 
     supports_general_chat = True
+    _BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
     def __init__(
         self,
         *,
         api_key: str,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.8-flash",
         max_tokens: int = 1024,
         temperature: float = 0.2,
     ) -> None:
@@ -210,6 +211,12 @@ class GeminiLLMClient:
         self._model = model
         self._max_tokens = max_tokens
         self._temperature = temperature
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "x-goog-api-key": self._api_key,
+            "Content-Type": "application/json",
+        }
 
     def _payload(
         self,
@@ -231,6 +238,32 @@ class GeminiLLMClient:
             },
         }
 
+    async def _discover_fallback_model(self, client: httpx.AsyncClient) -> str | None:
+        resp = await client.get(f"{self._BASE_URL}/models", headers=self._headers())
+        if resp.status_code != 200:
+            return None
+        models = resp.json().get("models", [])
+        candidates: list[str] = []
+        for m in models:
+            methods = m.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            name = (m.get("name") or "").removeprefix("models/")
+            lower = name.lower()
+            if not lower.startswith("gemini"):
+                continue
+            if any(skip in lower for skip in ("embedding", "image", "tts", "audio", "robotics", "computer")):
+                continue
+            candidates.append(name)
+
+        if not candidates:
+            return None
+        flash_models = [c for c in candidates if "flash" in c.lower() and "lite" not in c.lower()]
+        lite_models = [c for c in candidates if "flash" in c.lower()]
+        chosen = (flash_models or lite_models or candidates)[-1]
+        self._model = chosen
+        return chosen
+
     async def generate(
         self,
         *,
@@ -238,19 +271,19 @@ class GeminiLLMClient:
         user_prompt: str,
         messages: list[dict[str, str]] | None = None,
     ) -> str:
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self._model}:generateContent?key={self._api_key}"
+        payload = self._payload(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            messages=messages,
         )
         async with httpx.AsyncClient(timeout=45.0) as client:
-            resp = await client.post(
-                url,
-                json=self._payload(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    messages=messages,
-                ),
-            )
+            url = f"{self._BASE_URL}/models/{self._model}:generateContent"
+            resp = await client.post(url, headers=self._headers(), json=payload)
+            if resp.status_code == 404:
+                fallback = await self._discover_fallback_model(client)
+                if fallback:
+                    url = f"{self._BASE_URL}/models/{fallback}:generateContent"
+                    resp = await client.post(url, headers=self._headers(), json=payload)
             resp.raise_for_status()
             data = resp.json()
         parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
@@ -263,32 +296,38 @@ class GeminiLLMClient:
         user_prompt: str,
         messages: list[dict[str, str]] | None = None,
     ) -> AsyncIterator[str]:
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self._model}:streamGenerateContent?alt=sse&key={self._api_key}"
+        payload = self._payload(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            messages=messages,
         )
-        async with httpx.AsyncClient(timeout=60.0) as client, client.stream(
-            "POST",
-            url,
-            json=self._payload(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                messages=messages,
-            ),
-        ) as resp:
-            resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                if not line.startswith("data:"):
-                    continue
-                raw = line[5:].strip()
-                if not raw:
-                    continue
-                chunk = json.loads(raw)
-                parts = chunk.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-                for p in parts:
-                    text = p.get("text")
-                    if text:
-                        yield text
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            for attempt in range(2):
+                url = f"{self._BASE_URL}/models/{self._model}:streamGenerateContent?alt=sse"
+                async with client.stream(
+                    "POST",
+                    url,
+                    headers=self._headers(),
+                    json=payload,
+                ) as resp:
+                    if resp.status_code == 404 and attempt == 0:
+                        fallback = await self._discover_fallback_model(client)
+                        if fallback:
+                            continue
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if not raw:
+                            continue
+                        chunk = json.loads(raw)
+                        parts = chunk.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                        for p in parts:
+                            text = p.get("text")
+                            if text:
+                                yield text
+                    return
 
 
 _BLOCK_RE = re.compile(
