@@ -233,7 +233,7 @@ class GeminiLLMClient:
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": contents,
             "generationConfig": {
-                "maxOutputTokens": self._max_tokens,
+                "maxOutputTokens": max(self._max_tokens, 4096),
                 "temperature": self._temperature,
             },
         }
@@ -277,15 +277,19 @@ class GeminiLLMClient:
             messages=messages,
         )
         async with httpx.AsyncClient(timeout=45.0) as client:
-            url = f"{self._BASE_URL}/models/{self._model}:generateContent"
-            resp = await client.post(url, headers=self._headers(), json=payload)
-            if resp.status_code == 404:
-                fallback = await self._discover_fallback_model(client)
-                if fallback:
-                    url = f"{self._BASE_URL}/models/{fallback}:generateContent"
-                    resp = await client.post(url, headers=self._headers(), json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+            for attempt in range(3):
+                url = f"{self._BASE_URL}/models/{self._model}:generateContent"
+                resp = await client.post(url, headers=self._headers(), json=payload)
+                if resp.status_code == 404 and attempt == 0:
+                    fallback = await self._discover_fallback_model(client)
+                    if fallback:
+                        continue
+                if resp.status_code in (429, 502, 503, 504) and attempt < 2:
+                    await asyncio.sleep(0.6 * (attempt + 1))
+                    continue
+                resp.raise_for_status()
+                data = resp.json()
+                break
         parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
         return "".join(p.get("text", "") for p in parts).strip()
 
