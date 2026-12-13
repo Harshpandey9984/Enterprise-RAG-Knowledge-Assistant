@@ -43,4 +43,5 @@ def metrics(container: AppContainer = Depends(get_container)) -> dict[str, objec
         "embedding_backend": container.settings.embedding_backend,
         "reranker_backend": container.settings.reranker_backend,
         "default_retrieval_mode": container.settings.default_retrieval_mode,
+        "general_chat_ready": container.llm.supports_general_chat,
     }

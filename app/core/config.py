@@ -37,11 +37,18 @@ class Settings(BaseSettings):
                 return "postgresql+psycopg://" + value[len("postgresql://") :]
         return value
 
-    # Claude API
+    # LLM Providers (Claude primary; optional OpenAI / Groq / Gemini fallback)
     anthropic_api_key: str = ""
     anthropic_model: str = "claude-sonnet-4-20250514"
     anthropic_max_tokens: int = Field(default=1024, ge=64, le=4096)
     anthropic_temperature: float = Field(default=0.1, ge=0.0, le=1.0)
+    openai_api_key: str = ""
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_model: str = "gpt-4o-mini"
+    groq_api_key: str = ""
+    groq_model: str = "llama-3.3-70b-versatile"
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
 
     # Embeddings & Reranking
     embedding_backend: Literal["sentence_transformers", "hash"] = "sentence_transformers"

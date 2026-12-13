@@ -72,6 +72,27 @@ def test_rag_returns_numbered_citations_with_scripted_llm() -> None:
     assert resp.status_code == 200
     data = resp.json()
     assert data["grounded"] is True
+    assert data["answer_source"] == "rag"
     assert data["used_citation_indices"] == [1]
     assert data["citations"][0]["filename"] == "sec.md"
     assert "[1]" in data["answer"]
+
+
+def test_rag_general_fallback_answers_without_uploaded_docs() -> None:
+    client, _repo, _cache = make_test_client(
+        llm=ScriptedLLM("Reciprocal Rank Fusion merges ranked lists using 1 / (k + rank).")
+    )
+    resp = client.post(
+        "/api/v1/query",
+        json={
+            "question": "Explain Reciprocal Rank Fusion without any uploaded files.",
+            "general_fallback": True,
+            "history": [{"role": "user", "content": "Contact me at alice@example.com"}],
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["grounded"] is False
+    assert data["answer_source"] == "general_llm"
+    assert data["citations"] == []
+    assert "Reciprocal Rank Fusion" in data["answer"]

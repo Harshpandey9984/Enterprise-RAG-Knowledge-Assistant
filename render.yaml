@@ -33,6 +33,12 @@ services:
         value: "false"
       - key: ANTHROPIC_API_KEY
         value: ""
+      - key: OPENAI_API_KEY
+        value: ""
+      - key: GROQ_API_KEY
+        value: ""
+      - key: GEMINI_API_KEY
+        value: ""
 
   - type: keyvalue
     name: enterprise-rag-cache

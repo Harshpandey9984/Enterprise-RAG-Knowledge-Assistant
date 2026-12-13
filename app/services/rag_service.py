@@ -10,10 +10,11 @@ import anyio
 from app.cache.redis_cache import CacheBackend
 from app.core.config import Settings
 from app.core.exceptions import PromptInjectionDetectedError
-from app.generation.citations import build_citations, verify_citations
+from app.generation.citations import build_citations, is_idk_response, verify_citations
 from app.generation.llm import LLMClient
 from app.generation.prompts import (
     CITATION_SYSTEM_PROMPT,
+    GENERAL_ASSISTANT_SYSTEM_PROMPT,
     IDK_FALLBACK_ANSWER,
     build_user_prompt,
 )
@@ -21,6 +22,7 @@ from app.guardrails.injection import PromptInjectionFilter
 from app.guardrails.pii import PIIRedactor
 from app.retrieval.service import RetrievalService
 from app.schemas.query import (
+    ChatTurn,
     GuardrailReport,
     LatencyBreakdown,
     QueryRequest,
@@ -99,20 +101,32 @@ class RagService:
 
         return working
 
+    def _sanitize_history(self, history: list[ChatTurn]) -> list[dict[str, str]]:
+        messages: list[dict[str, str]] = []
+        for turn in history:
+            content = turn.content
+            if self._settings.enable_pii_redaction:
+                content = self._pii.redact(content).redacted_text
+            messages.append({"role": turn.role, "content": content})
+        return messages
+
     async def answer(self, request: QueryRequest) -> QueryResponse:
         t_start = time.perf_counter()
         cleaned_question, guardrails = self._apply_query_guardrails(request.question)
+        safe_history = self._sanitize_history(request.history)
 
         corpus_version = self._cache.get_corpus_version()
+        use_cache = request.use_cache and not safe_history
         cache_key = self._cache.make_query_key(
             corpus_version=corpus_version,
             mode=request.mode.value,
             top_k=request.top_k,
             query=cleaned_question,
             document_ids=request.document_ids,
+            general_fallback=request.general_fallback,
         )
 
-        if request.use_cache:
+        if use_cache:
             cached = self._cache.get_json(cache_key)
             if cached is not None:
                 resp = QueryResponse.model_validate(cached)
@@ -132,10 +146,43 @@ class RagService:
 
         chunks = retrieval_res.chunks
         if not chunks or chunks[0].final_score < self._settings.min_relevance_score:
+            if request.general_fallback:
+                t_gen = time.perf_counter()
+                general_answer = await self._llm.generate(
+                    system_prompt=GENERAL_ASSISTANT_SYSTEM_PROMPT,
+                    user_prompt=cleaned_question,
+                    messages=safe_history,
+                )
+                generation_ms = (time.perf_counter() - t_gen) * 1000.0
+                total_ms = (time.perf_counter() - t_start) * 1000.0
+                resp = QueryResponse(
+                    answer=general_answer,
+                    grounded=False,
+                    answer_source="general_llm",
+                    citations=[],
+                    used_citation_indices=[],
+                    mode=request.mode,
+                    cache_hit=False,
+                    corpus_version=corpus_version,
+                    latency=LatencyBreakdown(
+                        retrieval_ms=round(retrieval_res.retrieval_ms, 2),
+                        rerank_ms=round(retrieval_res.rerank_ms, 2),
+                        generation_ms=round(generation_ms, 2),
+                        total_ms=round(total_ms, 2),
+                    ),
+                    guardrails=guardrails,
+                )
+                if use_cache and self._llm.supports_general_chat:
+                    self._cache.set_json(
+                        cache_key, resp.model_dump(mode="json"), self._settings.cache_ttl_seconds
+                    )
+                return resp
+
             total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
             resp = QueryResponse(
                 answer=IDK_FALLBACK_ANSWER,
                 grounded=False,
+                answer_source="fallback",
                 citations=[],
                 used_citation_indices=[],
                 mode=request.mode,
@@ -149,7 +196,7 @@ class RagService:
                 ),
                 guardrails=guardrails,
             )
-            if request.use_cache:
+            if use_cache:
                 self._cache.set_json(
                     cache_key, resp.model_dump(mode="json"), self._settings.cache_ttl_seconds
                 )
@@ -166,11 +213,49 @@ class RagService:
         generation_ms = (time.perf_counter() - t_gen) * 1000.0
 
         verified = verify_citations(raw_answer, safe_chunks)
-        total_ms = (time.perf_counter() - t_start) * 1000.0
+        if (
+            request.general_fallback
+            and not verified.grounded
+            and is_idk_response(verified.answer)
+            and self._llm.supports_general_chat
+        ):
+            t_gen2 = time.perf_counter()
+            general_answer = await self._llm.generate(
+                system_prompt=GENERAL_ASSISTANT_SYSTEM_PROMPT,
+                user_prompt=cleaned_question,
+                messages=safe_history,
+            )
+            generation_ms += (time.perf_counter() - t_gen2) * 1000.0
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+            resp = QueryResponse(
+                answer=general_answer,
+                grounded=False,
+                answer_source="general_llm",
+                citations=[],
+                used_citation_indices=[],
+                mode=request.mode,
+                cache_hit=False,
+                corpus_version=corpus_version,
+                latency=LatencyBreakdown(
+                    retrieval_ms=round(retrieval_res.retrieval_ms, 2),
+                    rerank_ms=round(retrieval_res.rerank_ms, 2),
+                    generation_ms=round(generation_ms, 2),
+                    total_ms=round(total_ms, 2),
+                ),
+                guardrails=guardrails,
+            )
+            if use_cache:
+                self._cache.set_json(
+                    cache_key, resp.model_dump(mode="json"), self._settings.cache_ttl_seconds
+                )
+            return resp
 
+        total_ms = (time.perf_counter() - t_start) * 1000.0
+        answer_source = "rag" if verified.grounded else "fallback"
         resp = QueryResponse(
             answer=verified.answer,
             grounded=verified.grounded,
+            answer_source=answer_source,
             citations=verified.citations,
             used_citation_indices=verified.used_indices,
             mode=request.mode,
@@ -184,7 +269,7 @@ class RagService:
             ),
             guardrails=guardrails,
         )
-        if request.use_cache:
+        if use_cache:
             self._cache.set_json(
                 cache_key, resp.model_dump(mode="json"), self._settings.cache_ttl_seconds
             )
@@ -202,16 +287,19 @@ class RagService:
             )
             return
 
+        safe_history = self._sanitize_history(request.history)
         corpus_version = self._cache.get_corpus_version()
+        use_cache = request.use_cache and not safe_history
         cache_key = self._cache.make_query_key(
             corpus_version=corpus_version,
             mode=request.mode.value,
             top_k=request.top_k,
             query=cleaned_question,
             document_ids=request.document_ids,
+            general_fallback=request.general_fallback,
         )
 
-        if request.use_cache:
+        if use_cache:
             cached = self._cache.get_json(cache_key)
             if cached is not None:
                 resp = QueryResponse.model_validate(cached)
@@ -222,6 +310,7 @@ class RagService:
                         "cache_hit": True,
                         "corpus_version": corpus_version,
                         "mode": request.mode.value,
+                        "answer_source": resp.answer_source,
                         "citations": [c.model_dump(mode="json") for c in resp.citations],
                         "guardrails": resp.guardrails.model_dump(mode="json"),
                     },
@@ -244,12 +333,60 @@ class RagService:
         chunks = retrieval_res.chunks
 
         if not chunks or chunks[0].final_score < self._settings.min_relevance_score:
+            if request.general_fallback:
+                yield _format_sse(
+                    "metadata",
+                    {
+                        "cache_hit": False,
+                        "corpus_version": corpus_version,
+                        "mode": request.mode.value,
+                        "answer_source": "general_llm",
+                        "citations": [],
+                        "guardrails": guardrails.model_dump(mode="json"),
+                    },
+                )
+                t_gen = time.perf_counter()
+                collected_gen: list[str] = []
+                async for token in self._llm.stream(
+                    system_prompt=GENERAL_ASSISTANT_SYSTEM_PROMPT,
+                    user_prompt=cleaned_question,
+                    messages=safe_history,
+                ):
+                    collected_gen.append(token)
+                    yield _format_sse("token", {"text": token})
+                generation_ms = (time.perf_counter() - t_gen) * 1000.0
+                total_ms = (time.perf_counter() - t_start) * 1000.0
+                resp = QueryResponse(
+                    answer="".join(collected_gen).strip(),
+                    grounded=False,
+                    answer_source="general_llm",
+                    citations=[],
+                    used_citation_indices=[],
+                    mode=request.mode,
+                    cache_hit=False,
+                    corpus_version=corpus_version,
+                    latency=LatencyBreakdown(
+                        retrieval_ms=round(retrieval_res.retrieval_ms, 2),
+                        rerank_ms=round(retrieval_res.rerank_ms, 2),
+                        generation_ms=round(generation_ms, 2),
+                        total_ms=round(total_ms, 2),
+                    ),
+                    guardrails=guardrails,
+                )
+                if use_cache and self._llm.supports_general_chat:
+                    self._cache.set_json(
+                        cache_key, resp.model_dump(mode="json"), self._settings.cache_ttl_seconds
+                    )
+                yield _format_sse("done", resp.model_dump(mode="json"))
+                return
+
             yield _format_sse(
                 "metadata",
                 {
                     "cache_hit": False,
                     "corpus_version": corpus_version,
                     "mode": request.mode.value,
+                    "answer_source": "fallback",
                     "citations": [],
                     "guardrails": guardrails.model_dump(mode="json"),
                 },
@@ -259,6 +396,7 @@ class RagService:
             resp = QueryResponse(
                 answer=IDK_FALLBACK_ANSWER,
                 grounded=False,
+                answer_source="fallback",
                 citations=[],
                 used_citation_indices=[],
                 mode=request.mode,
@@ -272,7 +410,7 @@ class RagService:
                 ),
                 guardrails=guardrails,
             )
-            if request.use_cache:
+            if use_cache:
                 self._cache.set_json(
                     cache_key, resp.model_dump(mode="json"), self._settings.cache_ttl_seconds
                 )
@@ -287,6 +425,7 @@ class RagService:
                 "cache_hit": False,
                 "corpus_version": corpus_version,
                 "mode": request.mode.value,
+                "answer_source": "rag",
                 "citations": [c.model_dump(mode="json") for c in pre_citations],
                 "guardrails": guardrails.model_dump(mode="json"),
             },
@@ -308,6 +447,7 @@ class RagService:
         resp = QueryResponse(
             answer=verified.answer,
             grounded=verified.grounded,
+            answer_source="rag" if verified.grounded else "fallback",
             citations=verified.citations,
             used_citation_indices=verified.used_indices,
             mode=request.mode,
@@ -321,7 +461,7 @@ class RagService:
             ),
             guardrails=guardrails,
         )
-        if request.use_cache:
+        if use_cache:
             self._cache.set_json(
                 cache_key, resp.model_dump(mode="json"), self._settings.cache_ttl_seconds
             )

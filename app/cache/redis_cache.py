@@ -25,6 +25,7 @@ class CacheBackend(Protocol):
         top_k: int,
         query: str,
         document_ids: list[str] | None = None,
+        general_fallback: bool = False,
     ) -> str: ...
 
     def health_check(self) -> bool: ...
@@ -37,10 +38,11 @@ def build_query_cache_key(
     top_k: int,
     query: str,
     document_ids: list[str] | None = None,
+    general_fallback: bool = False,
 ) -> str:
     normalized_query = " ".join(query.strip().lower().split())
     doc_scope = ",".join(sorted(document_ids)) if document_ids else "*"
-    raw = f"v{corpus_version}|{mode}|{top_k}|{doc_scope}|{normalized_query}"
+    raw = f"v{corpus_version}|{mode}|{top_k}|{doc_scope}|gf={int(general_fallback)}|{normalized_query}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
     return f"rag:v{corpus_version}:q:{digest}"
 
@@ -101,6 +103,7 @@ class RedisCacheBackend:
         top_k: int,
         query: str,
         document_ids: list[str] | None = None,
+        general_fallback: bool = False,
     ) -> str:
         return build_query_cache_key(
             corpus_version=corpus_version,
@@ -108,6 +111,7 @@ class RedisCacheBackend:
             top_k=top_k,
             query=query,
             document_ids=document_ids,
+            general_fallback=general_fallback,
         )
 
     def health_check(self) -> bool:
@@ -145,6 +149,7 @@ class InMemoryCacheBackend:
         top_k: int,
         query: str,
         document_ids: list[str] | None = None,
+        general_fallback: bool = False,
     ) -> str:
         return build_query_cache_key(
             corpus_version=corpus_version,
@@ -152,6 +157,7 @@ class InMemoryCacheBackend:
             top_k=top_k,
             query=query,
             document_ids=document_ids,
+            general_fallback=general_fallback,
         )
 
     def health_check(self) -> bool:

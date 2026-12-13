@@ -1,21 +1,48 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from collections.abc import AsyncIterator
 from typing import Protocol
 
-from app.generation.prompts import IDK_FALLBACK_ANSWER
+import httpx
+
+from app.core.config import Settings
+from app.generation.prompts import IDK_FALLBACK_ANSWER, NO_LLM_KEY_GENERAL_HINT
 
 
 class LLMClient(Protocol):
-    async def generate(self, *, system_prompt: str, user_prompt: str) -> str: ...
+    @property
+    def supports_general_chat(self) -> bool: ...
 
-    async def stream(self, *, system_prompt: str, user_prompt: str) -> AsyncIterator[str]: ...
+    async def generate(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        messages: list[dict[str, str]] | None = None,
+    ) -> str: ...
+
+    async def stream(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        messages: list[dict[str, str]] | None = None,
+    ) -> AsyncIterator[str]: ...
+
+
+def _build_message_list(user_prompt: str, messages: list[dict[str, str]] | None) -> list[dict[str, str]]:
+    if messages:
+        return [*messages, {"role": "user", "content": user_prompt}]
+    return [{"role": "user", "content": user_prompt}]
 
 
 class AnthropicClaudeClient:
-    """Async Anthropic Claude API client supporting both standard and SSE streaming responses."""
+    """Async Anthropic Claude API client supporting standard and SSE streaming responses."""
+
+    supports_general_chat = True
 
     def __init__(
         self,
@@ -32,28 +59,236 @@ class AnthropicClaudeClient:
         self._max_tokens = max_tokens
         self._temperature = temperature
 
-    async def generate(self, *, system_prompt: str, user_prompt: str) -> str:
+    async def generate(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        messages: list[dict[str, str]] | None = None,
+    ) -> str:
         response = await self._client.messages.create(
             model=self._model,
             max_tokens=self._max_tokens,
             temperature=self._temperature,
             system=system_prompt,
-            messages=[{"role": "user", "content": user_prompt}],
+            messages=_build_message_list(user_prompt, messages),
         )
         parts = [block.text for block in response.content if getattr(block, "type", "") == "text"]
         return "".join(parts).strip()
 
-    async def stream(self, *, system_prompt: str, user_prompt: str) -> AsyncIterator[str]:
+    async def stream(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        messages: list[dict[str, str]] | None = None,
+    ) -> AsyncIterator[str]:
         async with self._client.messages.stream(
             model=self._model,
             max_tokens=self._max_tokens,
             temperature=self._temperature,
             system=system_prompt,
-            messages=[{"role": "user", "content": user_prompt}],
+            messages=_build_message_list(user_prompt, messages),
         ) as stream:
             async for text in stream.text_stream:
                 if text:
                     yield text
+
+
+class OpenAICompatibleLLMClient:
+    """Async OpenAI / Groq / OpenAI-compatible Chat Completions client via httpx."""
+
+    supports_general_chat = True
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str = "https://api.openai.com/v1",
+        model: str = "gpt-4o-mini",
+        max_tokens: int = 1024,
+        temperature: float = 0.2,
+    ) -> None:
+        self._api_key = api_key
+        self._base_url = base_url.rstrip("/")
+        self._model = model
+        self._max_tokens = max_tokens
+        self._temperature = temperature
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+
+    def _payload(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        messages: list[dict[str, str]] | None,
+        stream: bool,
+    ) -> dict[str, object]:
+        full_messages = [{"role": "system", "content": system_prompt}]
+        full_messages.extend(_build_message_list(user_prompt, messages))
+        return {
+            "model": self._model,
+            "messages": full_messages,
+            "max_tokens": self._max_tokens,
+            "temperature": self._temperature,
+            "stream": stream,
+        }
+
+    async def generate(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        messages: list[dict[str, str]] | None = None,
+    ) -> str:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(
+                f"{self._base_url}/chat/completions",
+                headers=self._headers(),
+                json=self._payload(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    messages=messages,
+                    stream=False,
+                ),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        return data["choices"][0]["message"]["content"].strip()
+
+    async def stream(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        messages: list[dict[str, str]] | None = None,
+    ) -> AsyncIterator[str]:
+        async with httpx.AsyncClient(timeout=60.0) as client, client.stream(
+            "POST",
+            f"{self._base_url}/chat/completions",
+            headers=self._headers(),
+            json=self._payload(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                messages=messages,
+                stream=True,
+            ),
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw or raw == "[DONE]":
+                    continue
+                chunk = json.loads(raw)
+                delta = chunk.get("choices", [{}])[0].get("delta", {})
+                text = delta.get("content")
+                if text:
+                    yield text
+
+
+class GeminiLLMClient:
+    """Async Google Gemini REST API client via httpx."""
+
+    supports_general_chat = True
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str = "gemini-2.5-flash",
+        max_tokens: int = 1024,
+        temperature: float = 0.2,
+    ) -> None:
+        self._api_key = api_key
+        self._model = model
+        self._max_tokens = max_tokens
+        self._temperature = temperature
+
+    def _payload(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        messages: list[dict[str, str]] | None,
+    ) -> dict[str, object]:
+        contents: list[dict[str, object]] = []
+        for msg in _build_message_list(user_prompt, messages):
+            role = "model" if msg["role"] == "assistant" else "user"
+            contents.append({"role": role, "parts": [{"text": msg["content"]}]})
+        return {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": contents,
+            "generationConfig": {
+                "maxOutputTokens": self._max_tokens,
+                "temperature": self._temperature,
+            },
+        }
+
+    async def generate(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        messages: list[dict[str, str]] | None = None,
+    ) -> str:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self._model}:generateContent?key={self._api_key}"
+        )
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(
+                url,
+                json=self._payload(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    messages=messages,
+                ),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        return "".join(p.get("text", "") for p in parts).strip()
+
+    async def stream(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        messages: list[dict[str, str]] | None = None,
+    ) -> AsyncIterator[str]:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self._model}:streamGenerateContent?alt=sse&key={self._api_key}"
+        )
+        async with httpx.AsyncClient(timeout=60.0) as client, client.stream(
+            "POST",
+            url,
+            json=self._payload(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                messages=messages,
+            ),
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw:
+                    continue
+                chunk = json.loads(raw)
+                parts = chunk.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                for p in parts:
+                    text = p.get("text")
+                    if text:
+                        yield text
 
 
 _BLOCK_RE = re.compile(
@@ -73,10 +308,25 @@ _STOPWORDS = frozenset(
 
 
 class ExtractiveFallbackLLM:
-    """Local grounded extractive generator used when ANTHROPIC_API_KEY is unset."""
+    """Local grounded extractive generator used when no external LLM API key is set."""
 
-    async def generate(self, *, system_prompt: str, user_prompt: str) -> str:
+    supports_general_chat = False
+
+    async def generate(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        messages: list[dict[str, str]] | None = None,
+    ) -> str:
         blocks = _BLOCK_RE.findall(user_prompt)
+        if not blocks:
+            return (
+                NO_LLM_KEY_GENERAL_HINT
+                if "Context Passages:" not in user_prompt
+                else IDK_FALLBACK_ANSWER
+            )
+
         q_match = _QUESTION_RE.search(user_prompt)
         question = q_match.group(1) if q_match else ""
         q_tokens = {
@@ -85,7 +335,7 @@ class ExtractiveFallbackLLM:
             if len(t) > 2 and t not in _STOPWORDS
         }
 
-        if not blocks or not q_tokens:
+        if not q_tokens:
             return IDK_FALLBACK_ANSWER
 
         min_hits = 2 if len(q_tokens) >= 4 else 1
@@ -121,8 +371,18 @@ class ExtractiveFallbackLLM:
 
         return " ".join(chosen) if chosen else IDK_FALLBACK_ANSWER
 
-    async def stream(self, *, system_prompt: str, user_prompt: str) -> AsyncIterator[str]:
-        full = await self.generate(system_prompt=system_prompt, user_prompt=user_prompt)
+    async def stream(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        messages: list[dict[str, str]] | None = None,
+    ) -> AsyncIterator[str]:
+        full = await self.generate(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            messages=messages,
+        )
         words = full.split(" ")
         for i, word in enumerate(words):
             yield word + (" " if i < len(words) - 1 else "")
@@ -132,13 +392,62 @@ class ExtractiveFallbackLLM:
 class ScriptedLLM:
     """Deterministic LLM stub for unit tests."""
 
+    supports_general_chat = True
+
     def __init__(self, response_text: str) -> None:
         self._response = response_text
 
-    async def generate(self, *, system_prompt: str, user_prompt: str) -> str:
+    async def generate(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        messages: list[dict[str, str]] | None = None,
+    ) -> str:
         return self._response
 
-    async def stream(self, *, system_prompt: str, user_prompt: str) -> AsyncIterator[str]:
+    async def stream(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        messages: list[dict[str, str]] | None = None,
+    ) -> AsyncIterator[str]:
         for token in self._response.split(" "):
             yield token + " "
             await asyncio.sleep(0)
+
+
+def build_llm_client(settings: Settings) -> LLMClient:
+    """Select the configured LLM backend (Claude > OpenAI > Groq > Gemini > Local Fallback)."""
+    if settings.anthropic_api_key.strip():
+        return AnthropicClaudeClient(
+            api_key=settings.anthropic_api_key.strip(),
+            model=settings.anthropic_model,
+            max_tokens=settings.anthropic_max_tokens,
+            temperature=settings.anthropic_temperature,
+        )
+    if settings.openai_api_key.strip():
+        return OpenAICompatibleLLMClient(
+            api_key=settings.openai_api_key.strip(),
+            base_url=settings.openai_base_url,
+            model=settings.openai_model,
+            max_tokens=settings.anthropic_max_tokens,
+            temperature=settings.anthropic_temperature,
+        )
+    if settings.groq_api_key.strip():
+        return OpenAICompatibleLLMClient(
+            api_key=settings.groq_api_key.strip(),
+            base_url="https://api.groq.com/openai/v1",
+            model=settings.groq_model,
+            max_tokens=settings.anthropic_max_tokens,
+            temperature=settings.anthropic_temperature,
+        )
+    if settings.gemini_api_key.strip():
+        return GeminiLLMClient(
+            api_key=settings.gemini_api_key.strip(),
+            model=settings.gemini_model,
+            max_tokens=settings.anthropic_max_tokens,
+            temperature=settings.anthropic_temperature,
+        )
+    return ExtractiveFallbackLLM()

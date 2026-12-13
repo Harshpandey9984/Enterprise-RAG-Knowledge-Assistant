@@ -23,7 +23,7 @@ from app.db.repository import (
     VectorFTSRepository,
 )
 from app.eval.runner import EvaluationRunner
-from app.generation.llm import AnthropicClaudeClient, ExtractiveFallbackLLM, LLMClient
+from app.generation.llm import LLMClient, build_llm_client
 from app.guardrails.injection import PromptInjectionFilter
 from app.guardrails.pii import PIIRedactor
 from app.ingestion.service import IngestionService
@@ -79,16 +79,9 @@ def build_container(
         )
 
     if llm is None:
-        if settings.anthropic_api_key.strip():
-            llm = AnthropicClaudeClient(
-                api_key=settings.anthropic_api_key.strip(),
-                model=settings.anthropic_model,
-                max_tokens=settings.anthropic_max_tokens,
-                temperature=settings.anthropic_temperature,
-            )
-        else:
-            logger.info("ANTHROPIC_API_KEY not set; using local ExtractiveFallbackLLM.")
-            llm = ExtractiveFallbackLLM()
+        llm = build_llm_client(settings)
+        if not llm.supports_general_chat:
+            logger.info("No LLM API key configured; using local ExtractiveFallbackLLM.")
 
     pii_redactor = PIIRedactor()
     injection_filter = PromptInjectionFilter()
