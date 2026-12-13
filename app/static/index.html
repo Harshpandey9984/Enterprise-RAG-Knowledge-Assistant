@@ -1096,6 +1096,15 @@
           <button type="button" class="export-btn" data-export="json">JSON</button>
         </div>
         <div class="answer-box" id="answerBox"><span class="answer-placeholder">Upload a document or pick a sample prompt above to stream a grounded answer with numbered citations [1], [2].</span></div>
+        <div class="export-bar" id="exportBarBottom">
+          <span class="export-label" id="exportStatusLabel">Export Response:</span>
+          <button type="button" class="export-btn" data-copy="true">Copy</button>
+          <button type="button" class="export-btn" data-export="pdf">PDF</button>
+          <button type="button" class="export-btn" data-export="docx">Word (.docx)</button>
+          <button type="button" class="export-btn" data-export="md">Markdown (.md)</button>
+          <button type="button" class="export-btn" data-export="txt">Text (.txt)</button>
+          <button type="button" class="export-btn" data-export="json">JSON</button>
+        </div>
         <div class="citations-grid" id="citationsList"></div>
       </section>
     </main>
@@ -1192,9 +1201,12 @@
     });
     clearChatBtn.addEventListener('click', () => {
       chatHistory = [];
+      lastExportPayload = null;
       clearChatBtn.style.display = 'none';
       metaBadges.innerHTML = '';
       citationsList.innerHTML = '';
+      exportBar.classList.remove('visible');
+      exportBarBottom.classList.remove('visible');
       answerBox.innerHTML = '<span class="answer-placeholder">Chat history cleared. Ask any general question or query your documents.</span>';
     });
 
@@ -1403,7 +1415,57 @@
     };
 
     const exportBar = document.getElementById('exportBar');
+    const exportBarBottom = document.getElementById('exportBarBottom');
+    const exportStatusLabel = document.getElementById('exportStatusLabel');
     const copyBtn = document.getElementById('copyBtn');
+
+    function detectRequestedExportFormat(q) {
+      if (!q) return null;
+      const lower = q.toLowerCase();
+      if (!/(convert|export|download|save|turn|make|create|generate|into|as\s+a)\b/.test(lower)) return null;
+      if (/\bpdf\b/.test(lower)) return 'pdf';
+      if (/\b(docx|word)\b/.test(lower)) return 'docx';
+      if (/\b(markdown|\.md)\b/.test(lower)) return 'md';
+      if (/\b(txt|text file)\b/.test(lower)) return 'txt';
+      if (/\bjson\b/.test(lower)) return 'json';
+      return null;
+    }
+
+    async function downloadExport(fmt, triggerBtn = null, autoTriggered = false) {
+      if (!lastExportPayload) return;
+      const origText = triggerBtn ? triggerBtn.textContent : '';
+      if (triggerBtn) {
+        triggerBtn.disabled = true;
+        triggerBtn.textContent = 'Exporting...';
+      }
+      try {
+        const res = await fetch('/api/v1/export', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...lastExportPayload, format: fmt }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `rag-response.${fmt}`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        exportStatusLabel.textContent = autoTriggered
+          ? `Downloaded rag-response.${fmt} automatically:`
+          : `Downloaded rag-response.${fmt}:`;
+      } catch (err) {
+        if (!autoTriggered) alert(`Export failed: ${err.message}`);
+      } finally {
+        if (triggerBtn) {
+          triggerBtn.disabled = false;
+          triggerBtn.textContent = origText;
+        }
+      }
+    }
 
     function renderResult(resp, askedQuestion) {
       const l = resp.latency || {};
@@ -1425,7 +1487,13 @@
           mode: resp.mode || selectedMode,
           citations: resp.citations || [],
         };
+        exportStatusLabel.textContent = 'Export Response:';
         exportBar.classList.add('visible');
+        exportBarBottom.classList.add('visible');
+        const autoFmt = detectRequestedExportFormat(askedQuestion);
+        if (autoFmt) {
+          downloadExport(autoFmt, null, true);
+        }
         if (askedQuestion && resp.answer_source === 'general_llm') {
           chatHistory.push({ role: 'user', content: askedQuestion.slice(0, 12000) });
           chatHistory.push({ role: 'assistant', content: resp.answer.slice(0, 12000) });
@@ -1470,6 +1538,7 @@
       metaBadges.innerHTML = '';
       citationsList.innerHTML = '';
       exportBar.classList.remove('visible');
+      exportBarBottom.classList.remove('visible');
       lastExportPayload = null;
       answerBox.classList.add('streaming');
       answerBox.innerHTML = '<span class="answer-placeholder">Thinking &amp; retrieving context...</span>';
@@ -1584,45 +1653,19 @@
       }
     });
 
-    copyBtn.addEventListener('click', async () => {
-      if (!lastExportPayload) return;
-      try {
-        await navigator.clipboard.writeText(lastExportPayload.answer);
-        copyBtn.textContent = 'Copied!';
-        setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500);
-      } catch (_) {}
+    document.querySelectorAll('#copyBtn, [data-copy]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (!lastExportPayload) return;
+        try {
+          await navigator.clipboard.writeText(lastExportPayload.answer);
+          btn.textContent = 'Copied!';
+          setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+        } catch (_) {}
+      });
     });
 
     document.querySelectorAll('[data-export]').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        if (!lastExportPayload) return;
-        const fmt = btn.dataset.export;
-        const origText = btn.textContent;
-        btn.disabled = true;
-        btn.textContent = 'Exporting...';
-        try {
-          const res = await fetch('/api/v1/export', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...lastExportPayload, format: fmt }),
-          });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const blob = await res.blob();
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = `rag-response.${fmt}`;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          URL.revokeObjectURL(url);
-        } catch (err) {
-          alert(`Export failed: ${err.message}`);
-        } finally {
-          btn.disabled = false;
-          btn.textContent = origText;
-        }
-      });
+      btn.addEventListener('click', () => downloadExport(btn.dataset.export, btn, false));
     });
 
     // 4-Mode Eval Modal
