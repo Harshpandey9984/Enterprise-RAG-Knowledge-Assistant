@@ -1329,6 +1329,11 @@
           </div>
         </div>
 
+        <div id="apiKeyBanner" style="display:none;margin-bottom:12px;padding:10px 14px;border-radius:12px;border:1px solid rgba(245,99,16,0.5);background:rgba(245,99,16,0.12);font-size:0.82rem;line-height:1.45;color:#FFE4D4;">
+          <strong style="color:var(--orange-bright);">General AI Key Not Configured Yet:</strong>
+          Add <code>GEMINI_API_KEY</code> (or <code>ANTHROPIC_API_KEY</code> / <code>OPENAI_API_KEY</code> / <code>GROQ_API_KEY</code>) in your server environment (<a href="https://dashboard.render.com/web/srv-dcf8lvg473hc739qq69g/env" target="_blank" rel="noopener" style="color:#FFFFFF;text-decoration:underline;">Render Env Settings</a>) and save changes to enable general AI answers.
+        </div>
+
         <div class="chat-thread" id="chatThread">
           <div class="chat-empty-state" id="chatEmptyState">
             <strong>Start a multi-turn research thread (Claude &amp; ChatGPT style)</strong>
@@ -1610,12 +1615,15 @@
         const docs = await docsRes.json();
         const metrics = await metricsRes.json();
         const llmPill = document.getElementById('llmPill');
+        const apiKeyBanner = document.getElementById('apiKeyBanner');
         if (metrics.general_chat_ready) {
           llmPill.textContent = 'General AI: Ready';
           llmPill.className = 'pill ok';
+          if (apiKeyBanner) apiKeyBanner.style.display = 'none';
         } else {
           llmPill.textContent = 'General AI: Needs API Key';
           llmPill.className = 'pill';
+          if (apiKeyBanner) apiKeyBanner.style.display = 'block';
         }
         document.getElementById('versionPill').textContent = `Corpus v${docs.corpus_version}`;
         document.getElementById('chunksPill').textContent = `${ready.indexed_chunks ?? 0} chunks`;
@@ -2285,11 +2293,18 @@
         }
 
         if (finalResp && finalResp.answer) {
-          chatHistory.push({ role: 'user', content: question.slice(0, 12000) });
-          chatHistory.push({ role: 'assistant', content: finalResp.answer.slice(0, 12000) });
-          if (chatHistory.length > 16) chatHistory = chatHistory.slice(-16);
-          await persistTurn(question, finalResp);
-          updateThreadChrome();
+          const isMissingKeyHint = finalResp.answer.startsWith(
+            'General AI chat mode is enabled, but no LLM API key is configured yet.'
+          );
+          if (!isMissingKeyHint) {
+            chatHistory.push({ role: 'user', content: question.slice(0, 12000) });
+            chatHistory.push({ role: 'assistant', content: finalResp.answer.slice(0, 12000) });
+            if (chatHistory.length > 16) chatHistory = chatHistory.slice(-16);
+            await persistTurn(question, finalResp);
+            updateThreadChrome();
+          } else {
+            questionInput.value = question;
+          }
         }
       } catch (err) {
         waveTrack.classList.remove('active');
