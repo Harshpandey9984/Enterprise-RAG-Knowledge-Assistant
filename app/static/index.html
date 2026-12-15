@@ -1057,6 +1057,23 @@
       color: var(--white);
     }
     .export-btn:disabled { opacity: 0.5; cursor: wait; }
+    .export-select {
+      background: var(--surface-2);
+      color: var(--white);
+      border: 1px solid rgba(245, 99, 16, 0.45);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-family: var(--font-sans);
+      font-size: 0.76rem;
+      font-weight: 600;
+      max-width: 280px;
+      cursor: pointer;
+    }
+    .export-select:focus {
+      outline: none;
+      border-color: var(--orange);
+      box-shadow: 0 0 0 2px rgba(245, 99, 16, 0.22);
+    }
 
     .cite-ref {
       display: inline-flex;
@@ -1337,8 +1354,21 @@
         <div class="chat-thread" id="chatThread">
           <div class="chat-empty-state" id="chatEmptyState">
             <strong>Start a multi-turn research thread (Claude &amp; ChatGPT style)</strong>
-            Ask any general question or query your uploaded documents. Every turn is saved automatically in History on the left so you can reload, search past topics, ask follow-up questions, and export any reply to formatted PDF or Word (.docx).
+            Ask any general question or query your uploaded documents. Every turn is saved automatically in History on the left so you can reload, search past topics, ask follow-up questions, and export any reply or the entire conversation to formatted PDF or Word (.docx).
           </div>
+        </div>
+
+        <div class="export-bar" id="chatExportBar" style="margin-bottom:14px;border-color:rgba(245,99,16,0.35);background:rgba(245,99,16,0.06);">
+          <span class="export-label" id="chatExportStatusLabel" style="color:var(--orange-bright);">Export Chat:</span>
+          <select class="export-select" id="exportScopeSelect" aria-label="Choose export scope">
+            <option value="all">Whole Conversation (All parts)</option>
+          </select>
+          <button type="button" class="export-btn" id="chatCopyBtn">Copy</button>
+          <button type="button" class="export-btn" data-chat-export="pdf">PDF</button>
+          <button type="button" class="export-btn" data-chat-export="docx">Word (.docx)</button>
+          <button type="button" class="export-btn" data-chat-export="md">Markdown (.md)</button>
+          <button type="button" class="export-btn" data-chat-export="txt">Text (.txt)</button>
+          <button type="button" class="export-btn" data-chat-export="json">JSON</button>
         </div>
 
         <div class="prompt-frame">
@@ -1447,8 +1477,12 @@
     let activeSessionId = localStorage.getItem(LOCAL_ACTIVE_ID_KEY) || generateSessionId();
     let activeSessionTitle = 'New Research Chat';
     let turnPayloads = {};
+    let orderedTurnIds = [];
     let turnCounter = 0;
     let lastWarmupAt = 0;
+    const chatExportBar = document.getElementById('chatExportBar');
+    const chatExportStatusLabel = document.getElementById('chatExportStatusLabel');
+    const exportScopeSelect = document.getElementById('exportScopeSelect');
 
     function generateSessionId() {
       if (window.crypto && typeof crypto.randomUUID === 'function') {
@@ -1543,10 +1577,12 @@
       localStorage.setItem(LOCAL_ACTIVE_ID_KEY, activeSessionId);
       chatHistory = [];
       turnPayloads = {};
+      orderedTurnIds = [];
       turnCounter = 0;
       chatThread.innerHTML = '';
       chatThread.appendChild(chatEmptyState);
       chatEmptyState.style.display = 'block';
+      refreshExportBar();
       updateThreadChrome();
       highlightActiveSessionInSidebar();
       questionInput.focus();
@@ -1811,9 +1847,52 @@
       return null;
     }
 
-    async function downloadExportForTurn(turnId, fmt, triggerBtn = null, autoTriggered = false, statusEl = null) {
-      const payload = turnPayloads[turnId];
-      if (!payload) return;
+    function refreshExportBar() {
+      const completed = orderedTurnIds.filter(id => Boolean(turnPayloads[id]));
+      if (!completed.length) {
+        chatExportBar.classList.remove('visible');
+        return;
+      }
+      const prevVal = exportScopeSelect.value;
+      const count = completed.length;
+      const optionsHtml = [
+        `<option value="all">Whole Conversation (All ${count} part${count === 1 ? '' : 's'})</option>`,
+        ...completed.map((id, idx) => {
+          const q = (turnPayloads[id].question || `Part ${idx + 1}`).replace(/\s+/g, ' ').trim();
+          const label = q.length > 44 ? q.slice(0, 44) + '...' : q;
+          return `<option value="${escapeHtml(id)}">Part ${idx + 1} only: ${escapeHtml(label)}</option>`;
+        }),
+      ];
+      exportScopeSelect.innerHTML = optionsHtml.join('');
+      if (prevVal && (prevVal === 'all' || turnPayloads[prevVal])) {
+        exportScopeSelect.value = prevVal;
+      } else {
+        exportScopeSelect.value = 'all';
+      }
+      chatExportStatusLabel.textContent = 'Export Chat:';
+      chatExportBar.classList.add('visible');
+    }
+
+    function buildExportRequestBody(scopeValue, fmt) {
+      if (scopeValue === 'all') {
+        const turns = orderedTurnIds.map(id => turnPayloads[id]).filter(Boolean);
+        if (!turns.length) return null;
+        return {
+          title: activeSessionTitle !== 'New Research Chat' ? activeSessionTitle : turns[0].question.slice(0, 80),
+          turns,
+          format: fmt,
+        };
+      }
+      const single = turnPayloads[scopeValue];
+      if (!single) return null;
+      return { ...single, format: fmt };
+    }
+
+    async function downloadExport(scopeValue, fmt, triggerBtn = null, autoTriggered = false, statusEl = null) {
+      const bodyObj = buildExportRequestBody(scopeValue, fmt);
+      if (!bodyObj) return;
+      const isWhole = scopeValue === 'all' && (bodyObj.turns || []).length > 1;
+      const downloadName = isWhole ? `rag-conversation.${fmt}` : `rag-response.${fmt}`;
       const origText = triggerBtn ? triggerBtn.textContent : '';
       if (triggerBtn) {
         triggerBtn.disabled = true;
@@ -1823,22 +1902,22 @@
         const res = await fetch('/api/v1/export', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...payload, format: fmt }),
+          body: JSON.stringify(bodyObj),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `rag-response.${fmt}`;
+        a.download = downloadName;
         document.body.appendChild(a);
         a.click();
         a.remove();
         URL.revokeObjectURL(url);
         if (statusEl) {
           statusEl.textContent = autoTriggered
-            ? `Downloaded rag-response.${fmt} automatically:`
-            : `Downloaded rag-response.${fmt}:`;
+            ? `Downloaded ${downloadName} automatically:`
+            : `Downloaded ${downloadName}:`;
         }
       } catch (err) {
         if (!autoTriggered) alert(`Export failed: ${err.message}`);
@@ -1849,6 +1928,35 @@
         }
       }
     }
+
+    document.getElementById('chatCopyBtn').addEventListener('click', async (e) => {
+      const scope = exportScopeSelect.value || 'all';
+      let textToCopy = '';
+      if (scope === 'all') {
+        textToCopy = orderedTurnIds
+          .map((id, idx) => {
+            const p = turnPayloads[id];
+            return p ? `### Part ${idx + 1}: ${p.question}\n\n${p.answer}` : '';
+          })
+          .filter(Boolean)
+          .join('\n\n---\n\n');
+      } else if (turnPayloads[scope]) {
+        textToCopy = turnPayloads[scope].answer;
+      }
+      if (!textToCopy) return;
+      try {
+        await navigator.clipboard.writeText(textToCopy);
+        e.target.textContent = 'Copied!';
+        setTimeout(() => { e.target.textContent = 'Copy'; }, 1500);
+      } catch (_) {}
+    });
+
+    document.querySelectorAll('[data-chat-export]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const scope = exportScopeSelect.value || 'all';
+        downloadExport(scope, btn.dataset.chatExport, btn, false, chatExportStatusLabel);
+      });
+    });
 
     function createTurnElements(questionText) {
       chatEmptyState.style.display = 'none';
@@ -1861,10 +1969,11 @@
 
       turnCounter += 1;
       const turnId = `turn-${turnCounter}`;
+      const turnNum = turnCounter;
 
       const userEl = document.createElement('div');
       userEl.className = 'turn-user';
-      userEl.innerHTML = `<div class="turn-user-label">You</div><div>${escapeHtml(questionText)}</div>`;
+      userEl.innerHTML = `<div class="turn-user-label">You · Part ${turnNum}</div><div>${escapeHtml(questionText)}</div>`;
       chatThread.appendChild(userEl);
 
       const asstEl = document.createElement('div');
@@ -1873,7 +1982,7 @@
         <div class="meta-badges" style="margin-top:0;"></div>
         <div class="answer-box streaming" id="answerBox"><span class="answer-placeholder">Thinking &amp; retrieving context...</span></div>
         <div class="export-bar" id="exportBarBottom">
-          <span class="export-label" id="exportStatusLabel">Export Response:</span>
+          <span class="export-label" id="exportStatusLabel">Export Part #${turnNum} Only:</span>
           <button type="button" class="export-btn" data-copy-turn="${turnId}">Copy</button>
           <button type="button" class="export-btn" data-export-turn="${turnId}" data-fmt="pdf">PDF</button>
           <button type="button" class="export-btn" data-export-turn="${turnId}" data-fmt="docx">Word (.docx)</button>
@@ -1902,11 +2011,11 @@
       });
       exportEl.querySelectorAll('[data-export-turn]').forEach(btn => {
         btn.addEventListener('click', () => {
-          downloadExportForTurn(turnId, btn.dataset.fmt, btn, false, statusEl);
+          downloadExport(turnId, btn.dataset.fmt, btn, false, statusEl);
         });
       });
 
-      return { turnId, boxEl, metaEl, exportEl, statusEl, citesEl };
+      return { turnId, turnNum, boxEl, metaEl, exportEl, statusEl, citesEl };
     }
 
     function populateTurnResult(els, resp, askedQuestion, { fromRestore = false } = {}) {
@@ -1931,12 +2040,18 @@
           mode: resp.mode || selectedMode,
           citations: resp.citations || [],
         };
-        els.statusEl.textContent = 'Export Response:';
+        if (!orderedTurnIds.includes(els.turnId)) {
+          orderedTurnIds.push(els.turnId);
+        }
+        els.statusEl.textContent = `Export Part #${els.turnNum} Only:`;
         els.exportEl.classList.add('visible');
+        refreshExportBar();
         if (!fromRestore) {
           const autoFmt = detectRequestedExportFormat(askedQuestion);
           if (autoFmt) {
-            downloadExportForTurn(els.turnId, autoFmt, null, true, els.statusEl);
+            const wantsOnlyThisPart = /\b(only this|this part only|just this)\b/i.test(askedQuestion);
+            const targetScope = wantsOnlyThisPart ? els.turnId : (exportScopeSelect.value || 'all');
+            downloadExport(targetScope, autoFmt, null, true, targetScope === 'all' ? chatExportStatusLabel : els.statusEl);
           }
         }
       }
@@ -2124,9 +2239,11 @@
 
       chatHistory = [];
       turnPayloads = {};
+      orderedTurnIds = [];
       turnCounter = 0;
       chatThread.innerHTML = '';
       chatThread.appendChild(chatEmptyState);
+      refreshExportBar();
 
       const msgs = detail.messages || [];
       if (!msgs.length) {

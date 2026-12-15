@@ -123,3 +123,54 @@ def test_export_pdf_and_docx_handle_bullets_italics_and_tables_cleanly(
         assert "*&quot;El Fenomeno&quot;*" not in xml
         assert "Cristiano Ronaldo" in xml
         assert "<w:tbl>" in xml
+
+
+def test_export_full_conversation_turns_to_pdf_docx_and_json(test_client: TestClient) -> None:
+    import pypdf
+
+    payload = {
+        "title": "Akshay Kumar Career & Box Office",
+        "format": "pdf",
+        "turns": [
+            {
+                "question": "Tell me about Akshay Kumar",
+                "answer": "## Part 1: Overview\n* **Debut:** *Saugandh* (1991).\n* Gross: ₹650 - ₹800 Cr.",
+                "answer_source": "general_llm",
+                "mode": "hybrid_rerank",
+                "citations": [],
+            },
+            {
+                "question": "Top movies table",
+                "answer": "| Movie | Gross |\n| --- | --- |\n| 2.0 | ₹800 Cr |",
+                "answer_source": "general_llm",
+                "mode": "hybrid_rerank",
+                "citations": [],
+            },
+        ],
+    }
+
+    pdf_res = test_client.post("/api/v1/export", json=payload)
+    assert pdf_res.status_code == 200
+    assert "rag-conversation.pdf" in pdf_res.headers["content-disposition"]
+    reader = pypdf.PdfReader(io.BytesIO(pdf_res.content))
+    txt = "\n".join(p.extract_text() or "" for p in reader.pages)
+    assert "PART 1 OF 2" in txt
+    assert "PART 2 OF 2" in txt
+    assert "Tell me about Akshay Kumar" in txt
+    assert "Top movies table" in txt
+    assert "Rs. 650" in txt
+    assert "----" not in txt
+
+    docx_res = test_client.post("/api/v1/export", json={**payload, "format": "docx"})
+    assert docx_res.status_code == 200
+    assert "rag-conversation.docx" in docx_res.headers["content-disposition"]
+    with zipfile.ZipFile(io.BytesIO(docx_res.content)) as zf:
+        xml = zf.read("word/document.xml").decode("utf-8")
+        assert "PART 1 OF 2" in xml
+        assert "PART 2 OF 2" in xml
+        assert "Top movies table" in xml
+
+    json_res = test_client.post("/api/v1/export", json={**payload, "format": "json"})
+    assert json_res.status_code == 200
+    assert json_res.json()["turn_count"] == 2
+    assert len(json_res.json()["turns"]) == 2

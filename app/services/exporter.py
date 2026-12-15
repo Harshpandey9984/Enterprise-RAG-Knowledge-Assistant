@@ -12,9 +12,10 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 from fpdf import FPDF
-from fpdf.enums import XPos, YPos
+from fpdf.enums import TableCellFillMode, XPos, YPos
+from fpdf.fonts import FontFace
 
-from app.schemas.export import ExportFormat, ExportRequest
+from app.schemas.export import ExportFormat, ExportRequest, ExportTurn
 
 _LATIN1_MAP = str.maketrans(
     {
@@ -28,12 +29,19 @@ _LATIN1_MAP = str.maketrans(
         "\u2026": "...",
         "\u2192": "->",
         "\u2190": "<-",
+        "\u20b9": "Rs. ",
+        "\u20ac": "EUR ",
+        "\u00a3": "GBP ",
+        "\u2248": "~",
+        "\u2264": "<=",
+        "\u2265": ">=",
+        "\u00d7": "x",
         "\u00a0": " ",
     }
 )
 
 _INLINE_TOKEN_RE = re.compile(
-    r"(\*\*\*[^*\n]+?\*\*\*|\*\*[^*\n]+?\*\*|\*[^*\n]+?\*|`[^`\n]+?`|\[[^\]\n]+\]\([^)\n]+\))"
+    r"(\*\*\*[^*\n]+?\*\*\*|\*\*[^*\n]+?\*\*|\*[^*\n]+?\*|(?:^|(?<=\s))_[^_\n]+?_(?=$|[\s.,;:!?])|`[^`\n]+?`|\[[^\]\n]+\]\([^)\n]+\))"
 )
 _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{0,}:?\s*$")
 
@@ -48,7 +56,7 @@ class InlineSpan:
 
 
 def _parse_inline_md(text: str) -> list[InlineSpan]:
-    """Parse markdown inline spans (***bold+italic***, **bold**, *italic*, `code`, [label](url))."""
+    """Parse markdown inline spans (***bold+italic***, **bold**, *italic*, _italic_, `code`, [label](url))."""
     spans: list[InlineSpan] = []
     pos = 0
     for match in _INLINE_TOKEN_RE.finditer(text):
@@ -58,10 +66,9 @@ def _parse_inline_md(text: str) -> list[InlineSpan]:
         if tok.startswith("***") and tok.endswith("***") and len(tok) > 6:
             spans.append(InlineSpan(text=tok[3:-3], bold=True, italic=True))
         elif tok.startswith("**") and tok.endswith("**") and len(tok) > 4:
-            # Handle nested *italic* inside **bold** cleanly by stripping inner * pairs
             inner = re.sub(r"\*([^*]+)\*", r"\1", tok[2:-2])
             spans.append(InlineSpan(text=inner, bold=True))
-        elif tok.startswith("*") and tok.endswith("*") and len(tok) > 2:
+        elif (tok.startswith("*") and tok.endswith("*") or tok.startswith("_") and tok.endswith("_")) and len(tok) > 2:
             spans.append(InlineSpan(text=tok[1:-1], italic=True))
         elif tok.startswith("`") and tok.endswith("`") and len(tok) > 2:
             spans.append(InlineSpan(text=tok[1:-1], code=True))
@@ -77,30 +84,33 @@ def _parse_inline_md(text: str) -> list[InlineSpan]:
 
 
 def _strip_inline_md(text: str) -> str:
-    return "".join(span.text for span in _parse_inline_md(text))
+    cleaned = "".join(span.text for span in _parse_inline_md(text))
+    # Strip leftover unmatched * or -- formatting noise
+    cleaned = re.sub(r"\*{1,3}", "", cleaned)
+    return cleaned
 
 
 def _pdf_safe(text: str) -> str:
-    """Normalize Unicode punctuation and drop unsupported glyphs for built-in PDF fonts."""
+    """Normalize Unicode punctuation/currency and drop unsupported glyphs for built-in PDF fonts."""
     translated = text.translate(_LATIN1_MAP)
     return translated.encode("latin-1", errors="replace").decode("latin-1")
 
 
 def _pdf_markdown_text(text: str) -> str:
-    """Convert inline markdown into safe fpdf2 markdown markup (**bold**, --italic--)."""
+    """Convert inline markdown into safe fpdf2 markdown markup (**bold**, __italic__)."""
     out: list[str] = []
     for span in _parse_inline_md(text):
-        safe = _pdf_safe(span.text).replace("--", "- -").replace("**", "").replace("__", "")
+        safe = _pdf_safe(span.text).replace("--", "- -").replace("__", " ").replace("**", "")
+        if not (span.bold or span.italic or span.code or span.link_url):
+            safe = safe.replace("*", "")
         if not safe:
             continue
         if span.bold and span.italic:
-            out.append(f"**--{safe}--**")
+            out.append(f"**__{safe}__**")
         elif span.bold:
             out.append(f"**{safe}**")
         elif span.italic:
-            out.append(f"--{safe}--")
-        elif span.link_url:
-            out.append(safe)
+            out.append(f"__{safe}__")
         else:
             out.append(safe)
     return "".join(out)
@@ -115,59 +125,93 @@ def _split_table_row(line: str) -> list[str]:
     return [cell.strip() for cell in stripped.split("|")]
 
 
-def _export_markdown(req: ExportRequest) -> bytes:
+def _export_markdown(req: ExportRequest, turns: list[ExportTurn]) -> bytes:
+    is_multi = len(turns) > 1
+    heading = req.title.strip() if (is_multi and req.title) else "Enterprise RAG Assistant Response"
     lines = [
-        "# Enterprise RAG Assistant Response",
+        f"# {heading}",
         "",
         f"- **Generated (UTC)**: {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}",
-        f"- **Mode**: `{req.mode}`",
-        f"- **Source**: `{req.answer_source}`",
-        "",
-        "## Question",
-        req.question.strip(),
-        "",
-        "## Answer",
-        req.answer.strip(),
+        f"- **Turns**: {len(turns)}",
+        f"- **Mode**: `{turns[-1].mode}`",
+        f"- **Source**: `{turns[-1].answer_source}`",
     ]
-    if req.citations:
-        lines.extend(["", "## Citations"])
-        for c in req.citations:
-            lines.append(
-                f"- **[{c.index}] {c.filename}** (page {c.page_number}, score {c.score}): {c.excerpt}"
-            )
+    for idx, turn in enumerate(turns, start=1):
+        if is_multi:
+            lines.extend(["", "---", "", f"## Turn {idx} of {len(turns)}"])
+        lines.extend(
+            [
+                "",
+                "### Question" if is_multi else "## Question",
+                turn.question.strip(),
+                "",
+                "### Answer" if is_multi else "## Answer",
+                turn.answer.strip(),
+            ]
+        )
+        if turn.citations:
+            lines.extend(["", "### Citations" if is_multi else "## Citations"])
+            for c in turn.citations:
+                lines.append(
+                    f"- **[{c.index}] {c.filename}** (page {c.page_number}, score {c.score}): {c.excerpt}"
+                )
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def _export_txt(req: ExportRequest) -> bytes:
+def _export_txt(req: ExportRequest, turns: list[ExportTurn]) -> bytes:
+    is_multi = len(turns) > 1
+    header = req.title.strip().upper() if (is_multi and req.title) else "ENTERPRISE RAG ASSISTANT RESPONSE"
     lines = [
-        "ENTERPRISE RAG ASSISTANT RESPONSE",
-        f"Generated: {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}",
-        f"Mode: {req.mode} | Source: {req.answer_source}",
-        "",
-        "QUESTION:",
-        req.question.strip(),
-        "",
-        "ANSWER:",
-        _strip_inline_md(req.answer.strip()),
+        header,
+        f"Generated: {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')} | Turns: {len(turns)}",
+        f"Mode: {turns[-1].mode} | Source: {turns[-1].answer_source}",
     ]
-    if req.citations:
-        lines.extend(["", "CITATIONS:"])
-        for c in req.citations:
-            lines.append(
-                f"[{c.index}] {c.filename} (page {c.page_number}, score {c.score}): {c.excerpt}"
-            )
+    for idx, turn in enumerate(turns, start=1):
+        lines.append("")
+        if is_multi:
+            lines.append(f"================ TURN {idx} OF {len(turns)} ================")
+        lines.extend(
+            [
+                "QUESTION:",
+                turn.question.strip(),
+                "",
+                "ANSWER:",
+                _strip_inline_md(turn.answer.strip()),
+            ]
+        )
+        if turn.citations:
+            lines.extend(["", "CITATIONS:"])
+            for c in turn.citations:
+                lines.append(
+                    f"[{c.index}] {c.filename} (page {c.page_number}, score {c.score}): {c.excerpt}"
+                )
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def _export_json(req: ExportRequest) -> bytes:
-    payload = {
+def _export_json(req: ExportRequest, turns: list[ExportTurn]) -> bytes:
+    is_multi = len(turns) > 1
+    payload: dict[str, object] = {
         "generated_at_utc": datetime.now(UTC).isoformat(),
-        "mode": req.mode,
-        "answer_source": req.answer_source,
-        "question": req.question,
-        "answer": req.answer,
-        "citations": [c.model_dump(mode="json") for c in req.citations],
+        "title": req.title,
+        "turn_count": len(turns),
+        "mode": turns[-1].mode,
+        "answer_source": turns[-1].answer_source,
+        "turns": [
+            {
+                "turn": idx,
+                "question": t.question,
+                "answer": t.answer,
+                "answer_source": t.answer_source,
+                "mode": t.mode,
+                "citations": [c.model_dump(mode="json") for c in t.citations],
+            }
+            for idx, t in enumerate(turns, start=1)
+        ],
     }
+    if not is_multi:
+        payload["question"] = turns[0].question
+        payload["answer"] = turns[0].answer
+        payload["citations"] = [c.model_dump(mode="json") for c in turns[0].citations]
     return json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
 
 
@@ -196,7 +240,13 @@ def _set_paragraph_shading_and_border(p, fill_hex: str, border_hex: str) -> None
     p_pr.append(p_bdr)
 
 
-def _docx_write_spans(paragraph, text: str, *, base_size_pt: float = 10.5, color: RGBColor | None = None) -> None:
+def _docx_write_spans(
+    paragraph,
+    text: str,
+    *,
+    base_size_pt: float = 10.5,
+    color: RGBColor | None = None,
+) -> None:
     ink = color or RGBColor(0x1F, 0x23, 0x28)
     for span in _parse_inline_md(text):
         if not span.text:
@@ -254,47 +304,30 @@ def _add_docx_heading(doc: DocxDocument, text: str, *, level: int) -> None:
         run.font.color.rgb = RGBColor(0x3F, 0x3F, 0x46)
 
 
-def _export_docx(req: ExportRequest) -> bytes:
-    doc = DocxDocument()
-    for section in doc.sections:
-        section.top_margin = Inches(0.75)
-        section.bottom_margin = Inches(0.75)
-        section.left_margin = Inches(0.8)
-        section.right_margin = Inches(0.8)
-
-    normal_style = doc.styles["Normal"]
-    normal_style.font.name = "Calibri"
-    normal_style.font.size = Pt(10.5)
-    normal_style.font.color.rgb = RGBColor(0x1F, 0x23, 0x28)
-
-    title = doc.add_heading(level=0)
-    title_run = title.add_run("Enterprise RAG Knowledge Assistant")
-    title_run.bold = True
-    title_run.font.name = "Calibri"
-    title_run.font.size = Pt(20)
-    title_run.font.color.rgb = RGBColor(0xF5, 0x63, 0x10)
-
-    meta = doc.add_paragraph(
-        f"Generated: {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}  |  "
-        f"Mode: {req.mode}  |  Source: {req.answer_source}"
-    )
-    meta.paragraph_format.space_after = Pt(10)
-    if meta.runs:
-        meta.runs[0].font.size = Pt(9)
-        meta.runs[0].font.color.rgb = RGBColor(0x58, 0x58, 0x62)
+def _append_docx_turn(doc: DocxDocument, turn: ExportTurn, *, turn_idx: int, total_turns: int) -> None:
+    if total_turns > 1:
+        badge = doc.add_paragraph()
+        badge.paragraph_format.space_before = Pt(10 if turn_idx > 1 else 2)
+        badge.paragraph_format.space_after = Pt(4)
+        _set_paragraph_shading_and_border(badge, "F3F4F6", "F56310")
+        b_run = badge.add_run(f"PART {turn_idx} OF {total_turns}  ({turn.answer_source} · {turn.mode})")
+        b_run.bold = True
+        b_run.font.name = "Calibri"
+        b_run.font.size = Pt(9.5)
+        b_run.font.color.rgb = RGBColor(0xC8, 0x4B, 0x06)
 
     _add_docx_heading(doc, "Question", level=1)
     q_para = doc.add_paragraph()
     q_para.paragraph_format.space_before = Pt(4)
     q_para.paragraph_format.space_after = Pt(10)
     _set_paragraph_shading_and_border(q_para, "FFF7F2", "F56310")
-    q_run = q_para.add_run(req.question.strip())
+    q_run = q_para.add_run(turn.question.strip())
     q_run.font.name = "Calibri"
     q_run.font.size = Pt(10.5)
     q_run.font.color.rgb = RGBColor(0x18, 0x18, 0x1B)
 
     _add_docx_heading(doc, "Answer", level=1)
-    lines = req.answer.splitlines()
+    lines = turn.answer.splitlines()
     i = 0
     in_code = False
     code_lines: list[str] = []
@@ -333,7 +366,6 @@ def _export_docx(req: ExportRequest) -> bytes:
             i += 1
             continue
 
-        # Markdown table block
         if "|" in stripped and i + 1 < len(lines) and _TABLE_SEP_RE.match(lines[i + 1]):
             headers = _split_table_row(stripped)
             i += 2
@@ -347,17 +379,19 @@ def _export_docx(req: ExportRequest) -> bytes:
             table.alignment = WD_TABLE_ALIGNMENT.CENTER
             for col_idx in range(col_count):
                 cell = table.rows[0].cells[col_idx]
-                _set_cell_shading(cell, "FFF3EC")
+                _set_cell_shading(cell, "F56310")
                 p = cell.paragraphs[0]
                 p.paragraph_format.space_after = Pt(2)
                 val = headers[col_idx] if col_idx < len(headers) else ""
                 run = p.add_run(_strip_inline_md(val))
                 run.bold = True
                 run.font.size = Pt(9.5)
-                run.font.color.rgb = RGBColor(0x18, 0x18, 0x1B)
+                run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
             for row_idx, r_data in enumerate(rows_data, start=1):
                 for col_idx in range(col_count):
                     cell = table.rows[row_idx].cells[col_idx]
+                    if row_idx % 2 == 0:
+                        _set_cell_shading(cell, "F7F8FA")
                     p = cell.paragraphs[0]
                     p.paragraph_format.space_after = Pt(2)
                     val = r_data[col_idx] if col_idx < len(r_data) else ""
@@ -402,15 +436,54 @@ def _export_docx(req: ExportRequest) -> bytes:
     if in_code:
         _flush_docx_code()
 
-    if req.citations:
-        _add_docx_heading(doc, "Citations", level=1)
-        for c in req.citations:
+    if turn.citations:
+        _add_docx_heading(doc, "Citations", level=2)
+        for c in turn.citations:
             _add_formatted_paragraph(
                 doc,
                 f"**[{c.index}] {c.filename}** (page {c.page_number}, score {c.score}): {c.excerpt}",
                 style="List Bullet",
                 space_after=4,
             )
+
+
+def _export_docx(req: ExportRequest, turns: list[ExportTurn]) -> bytes:
+    doc = DocxDocument()
+    for section in doc.sections:
+        section.top_margin = Inches(0.75)
+        section.bottom_margin = Inches(0.75)
+        section.left_margin = Inches(0.8)
+        section.right_margin = Inches(0.8)
+
+    normal_style = doc.styles["Normal"]
+    normal_style.font.name = "Calibri"
+    normal_style.font.size = Pt(10.5)
+    normal_style.font.color.rgb = RGBColor(0x1F, 0x23, 0x28)
+
+    is_multi = len(turns) > 1
+    title = doc.add_heading(level=0)
+    title_text = (
+        f"Enterprise RAG Knowledge Assistant - {req.title.strip()}"
+        if (is_multi and req.title)
+        else "Enterprise RAG Knowledge Assistant"
+    )
+    title_run = title.add_run(title_text)
+    title_run.bold = True
+    title_run.font.name = "Calibri"
+    title_run.font.size = Pt(19 if is_multi else 20)
+    title_run.font.color.rgb = RGBColor(0xF5, 0x63, 0x10)
+
+    meta = doc.add_paragraph(
+        f"Generated: {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}  |  "
+        f"Turns: {len(turns)}  |  Mode: {turns[-1].mode}  |  Source: {turns[-1].answer_source}"
+    )
+    meta.paragraph_format.space_after = Pt(10)
+    if meta.runs:
+        meta.runs[0].font.size = Pt(9)
+        meta.runs[0].font.color.rgb = RGBColor(0x58, 0x58, 0x62)
+
+    for idx, turn in enumerate(turns, start=1):
+        _append_docx_turn(doc, turn, turn_idx=idx, total_turns=len(turns))
 
     buf = io.BytesIO()
     doc.save(buf)
@@ -469,43 +542,32 @@ def _safe_multi_cell(
     pdf.set_x(pdf.l_margin)
 
 
-def _export_pdf(req: ExportRequest) -> bytes:
-    pdf = _EnterprisePDF()
-    pdf.alias_nb_pages()
-    pdf.set_margins(15, 15, 15)
-    pdf.set_auto_page_break(auto=True, margin=18)
-    pdf.add_page()
-    usable_w = pdf.w - pdf.l_margin - pdf.r_margin
-
-    # Header Banner
-    pdf.set_fill_color(245, 99, 16)
-    pdf.rect(pdf.l_margin, pdf.t_margin, usable_w, 12, style="F")
-    pdf.set_xy(pdf.l_margin + 4, pdf.t_margin + 2.5)
-    pdf.set_font("Helvetica", "B", 13)
-    pdf.set_text_color(255, 255, 255)
-    pdf.cell(
-        usable_w - 8,
-        7,
-        "Enterprise RAG Knowledge Assistant",
-        new_x=XPos.LMARGIN,
-        new_y=YPos.NEXT,
-    )
-    pdf.ln(3)
-
-    pdf.set_x(pdf.l_margin)
-    pdf.set_font("Helvetica", "", 8.5)
-    pdf.set_text_color(90, 90, 98)
-    pdf.cell(
-        usable_w,
-        5,
-        _pdf_safe(
-            f"Generated: {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}  |  "
-            f"Mode: {req.mode}  |  Source: {req.answer_source}"
-        ),
-        new_x=XPos.LMARGIN,
-        new_y=YPos.NEXT,
-    )
-    pdf.ln(3)
+def _append_pdf_turn(
+    pdf: FPDF,
+    usable_w: float,
+    turn: ExportTurn,
+    *,
+    turn_idx: int,
+    total_turns: int,
+) -> None:
+    if total_turns > 1:
+        if turn_idx > 1:
+            pdf.ln(3)
+            if pdf.get_y() > pdf.h - pdf.b_margin - 26:
+                pdf.add_page()
+        pdf.set_fill_color(243, 244, 246)
+        pdf.set_font("Helvetica", "B", 9.5)
+        pdf.set_text_color(200, 75, 6)
+        pdf.set_x(pdf.l_margin)
+        pdf.cell(
+            usable_w,
+            7,
+            _pdf_safe(f"  PART {turn_idx} OF {total_turns}   |   Source: {turn.answer_source}   |   Mode: {turn.mode}"),
+            fill=True,
+            new_x=XPos.LMARGIN,
+            new_y=YPos.NEXT,
+        )
+        pdf.ln(2.5)
 
     # Question Section
     pdf.set_x(pdf.l_margin)
@@ -516,7 +578,7 @@ def _export_pdf(req: ExportRequest) -> bytes:
     pdf.set_font("Helvetica", "", 10)
     pdf.set_text_color(24, 24, 28)
     q_y_start = pdf.get_y()
-    _safe_multi_cell(pdf, usable_w - 3, 5.6, req.question.strip(), markdown=False, fill=True, x_offset=3)
+    _safe_multi_cell(pdf, usable_w - 3, 5.6, turn.question.strip(), markdown=False, fill=True, x_offset=3)
     q_y_end = pdf.get_y()
     pdf.set_fill_color(245, 99, 16)
     pdf.rect(pdf.l_margin, q_y_start, 1.4, max(q_y_end - q_y_start, 5.6), style="F")
@@ -529,7 +591,7 @@ def _export_pdf(req: ExportRequest) -> bytes:
     pdf.cell(usable_w, 6, "Answer", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.ln(1.5)
 
-    lines = req.answer.splitlines()
+    lines = turn.answer.splitlines()
     i = 0
     in_code = False
     code_lines: list[str] = []
@@ -575,7 +637,7 @@ def _export_pdf(req: ExportRequest) -> bytes:
             i += 1
             continue
 
-        # Markdown table block
+        # Markdown table block with readable white/light-gray body rows and orange header
         if "|" in stripped and i + 1 < len(lines) and _TABLE_SEP_RE.match(lines[i + 1]):
             headers = _split_table_row(stripped)
             i += 2
@@ -586,12 +648,19 @@ def _export_pdf(req: ExportRequest) -> bytes:
             col_count = max(len(headers), max((len(r) for r in rows_data), default=0), 1)
             col_w = usable_w / col_count
             pdf.ln(1.5)
-            pdf.set_font("Helvetica", "", 8.8)
+            pdf.set_fill_color(255, 255, 255)
+            pdf.set_draw_color(210, 214, 220)
+            pdf.set_font("Helvetica", "", 8.6)
             pdf.set_text_color(24, 24, 28)
+            heading_style = FontFace(emphasis="BOLD", color=(255, 255, 255), fill_color=(245, 99, 16))
             with pdf.table(
                 col_widths=[col_w] * col_count,
-                line_height=5.2,
+                line_height=4.9,
                 padding=2.0,
+                text_align="LEFT",
+                headings_style=heading_style,
+                cell_fill_color=(247, 248, 250),
+                cell_fill_mode=TableCellFillMode.EVEN_ROWS,
             ) as table:
                 hdr_row = table.row()
                 for col_idx in range(col_count):
@@ -687,15 +756,15 @@ def _export_pdf(req: ExportRequest) -> bytes:
     if in_code:
         _flush_pdf_code()
 
-    if req.citations:
-        pdf.ln(4)
+    if turn.citations:
+        pdf.ln(3)
         pdf.set_x(pdf.l_margin)
-        pdf.set_font("Helvetica", "B", 11)
+        pdf.set_font("Helvetica", "B", 10.5)
         pdf.set_text_color(245, 99, 16)
         pdf.cell(usable_w, 6, "Citations", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
         pdf.set_font("Helvetica", "", 9)
         pdf.set_text_color(45, 45, 52)
-        for c in req.citations:
+        for c in turn.citations:
             _safe_multi_cell(
                 pdf,
                 usable_w,
@@ -705,32 +774,85 @@ def _export_pdf(req: ExportRequest) -> bytes:
             )
             pdf.ln(1)
 
+
+def _export_pdf(req: ExportRequest, turns: list[ExportTurn]) -> bytes:
+    pdf = _EnterprisePDF()
+    pdf.alias_nb_pages()
+    pdf.set_margins(15, 15, 15)
+    pdf.set_auto_page_break(auto=True, margin=18)
+    pdf.add_page()
+    usable_w = pdf.w - pdf.l_margin - pdf.r_margin
+
+    is_multi = len(turns) > 1
+    banner_title = (
+        f"Enterprise RAG Knowledge Assistant ({len(turns)} Parts)"
+        if is_multi
+        else "Enterprise RAG Knowledge Assistant"
+    )
+
+    # Header Banner
+    pdf.set_fill_color(245, 99, 16)
+    pdf.rect(pdf.l_margin, pdf.t_margin, usable_w, 12, style="F")
+    pdf.set_xy(pdf.l_margin + 4, pdf.t_margin + 2.5)
+    pdf.set_font("Helvetica", "B", 13)
+    pdf.set_text_color(255, 255, 255)
+    pdf.cell(
+        usable_w - 8,
+        7,
+        _pdf_safe(banner_title),
+        new_x=XPos.LMARGIN,
+        new_y=YPos.NEXT,
+    )
+    pdf.ln(3)
+
+    pdf.set_x(pdf.l_margin)
+    pdf.set_font("Helvetica", "", 8.5)
+    pdf.set_text_color(90, 90, 98)
+    subtitle_topic = f"Topic: {req.title.strip()}  |  " if (is_multi and req.title) else ""
+    pdf.cell(
+        usable_w,
+        5,
+        _pdf_safe(
+            f"{subtitle_topic}Generated: {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}  |  "
+            f"Mode: {turns[-1].mode}  |  Source: {turns[-1].answer_source}"
+        ),
+        new_x=XPos.LMARGIN,
+        new_y=YPos.NEXT,
+    )
+    pdf.ln(3)
+
+    for idx, turn in enumerate(turns, start=1):
+        _append_pdf_turn(pdf, usable_w, turn, turn_idx=idx, total_turns=len(turns))
+
     return bytes(pdf.output())
 
 
 _FORMAT_META: dict[ExportFormat, tuple[str, str]] = {
-    ExportFormat.PDF: ("application/pdf", "rag-response.pdf"),
+    ExportFormat.PDF: ("application/pdf", "pdf"),
     ExportFormat.DOCX: (
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "rag-response.docx",
+        "docx",
     ),
-    ExportFormat.MARKDOWN: ("text/markdown; charset=utf-8", "rag-response.md"),
-    ExportFormat.TXT: ("text/plain; charset=utf-8", "rag-response.txt"),
-    ExportFormat.JSON: ("application/json; charset=utf-8", "rag-response.json"),
+    ExportFormat.MARKDOWN: ("text/markdown; charset=utf-8", "md"),
+    ExportFormat.TXT: ("text/plain; charset=utf-8", "txt"),
+    ExportFormat.JSON: ("application/json; charset=utf-8", "json"),
 }
 
 
 def export_response(req: ExportRequest) -> tuple[bytes, str, str]:
-    """Render an assistant response into PDF, Word (.docx), Markdown, TXT, or JSON bytes."""
-    media_type, filename = _FORMAT_META[req.format]
+    """Render a single turn or full multi-turn conversation into PDF, Word (.docx), MD, TXT, or JSON."""
+    turns = req.resolved_turns()
+    media_type, ext = _FORMAT_META[req.format]
+    prefix = "rag-conversation" if len(turns) > 1 else "rag-response"
+    filename = f"{prefix}.{ext}"
     if req.format == ExportFormat.PDF:
-        data = _export_pdf(req)
+        data = _export_pdf(req, turns)
     elif req.format == ExportFormat.DOCX:
-        data = _export_docx(req)
+        data = _export_docx(req, turns)
     elif req.format == ExportFormat.MARKDOWN:
-        data = _export_markdown(req)
+        data = _export_markdown(req, turns)
     elif req.format == ExportFormat.TXT:
-        data = _export_txt(req)
+        data = _export_txt(req, turns)
     else:
-        data = _export_json(req)
+        data = _export_json(req, turns)
     return data, media_type, filename
