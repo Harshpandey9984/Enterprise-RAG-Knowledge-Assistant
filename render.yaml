@@ -32,13 +32,13 @@ services:
       - key: PRELOAD_MODELS
         value: "false"
       - key: ANTHROPIC_API_KEY
-        value: ""
+        sync: false
       - key: OPENAI_API_KEY
-        value: ""
+        sync: false
       - key: GROQ_API_KEY
-        value: ""
+        sync: false
       - key: GEMINI_API_KEY
-        value: ""
+        sync: false
 
   - type: keyvalue
     name: enterprise-rag-cache
