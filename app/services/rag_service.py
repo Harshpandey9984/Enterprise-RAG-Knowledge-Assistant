@@ -224,7 +224,7 @@ class RagService:
             raw_answer = await self._llm.generate(
                 system_prompt=sys_prompt,
                 user_prompt=user_prompt,
-                messages=safe_history if use_hybrid_chat else None,
+                messages=safe_history or None,
             )
         except Exception as exc:
             raise UpstreamLLMError(f"LLM generation failed: {type(exc).__name__}: {exc}") from exc
@@ -460,7 +460,7 @@ class RagService:
             async for token in self._llm.stream(
                 system_prompt=sys_prompt,
                 user_prompt=user_prompt,
-                messages=safe_history if use_hybrid_chat else None,
+                messages=safe_history or None,
             ):
                 collected.append(token)
                 yield _format_sse("token", {"text": token})

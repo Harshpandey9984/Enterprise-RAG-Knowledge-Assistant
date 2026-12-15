@@ -3,10 +3,14 @@ from __future__ import annotations
 import io
 import json
 import re
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from docx import Document as DocxDocument
-from docx.shared import Pt, RGBColor
+from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Inches, Pt, RGBColor
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
 
@@ -19,14 +23,61 @@ _LATIN1_MAP = str.maketrans(
         "\u201c": '"',
         "\u201d": '"',
         "\u2013": "-",
-        "\u2014": "--",
-        "\u2022": "*",
+        "\u2014": " - ",
+        "\u2022": "-",
         "\u2026": "...",
         "\u2192": "->",
         "\u2190": "<-",
         "\u00a0": " ",
     }
 )
+
+_INLINE_TOKEN_RE = re.compile(
+    r"(\*\*\*[^*\n]+?\*\*\*|\*\*[^*\n]+?\*\*|\*[^*\n]+?\*|`[^`\n]+?`|\[[^\]\n]+\]\([^)\n]+\))"
+)
+_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{0,}:?\s*$")
+
+
+@dataclass(slots=True)
+class InlineSpan:
+    text: str
+    bold: bool = False
+    italic: bool = False
+    code: bool = False
+    link_url: str | None = None
+
+
+def _parse_inline_md(text: str) -> list[InlineSpan]:
+    """Parse markdown inline spans (***bold+italic***, **bold**, *italic*, `code`, [label](url))."""
+    spans: list[InlineSpan] = []
+    pos = 0
+    for match in _INLINE_TOKEN_RE.finditer(text):
+        if match.start() > pos:
+            spans.append(InlineSpan(text=text[pos : match.start()]))
+        tok = match.group(0)
+        if tok.startswith("***") and tok.endswith("***") and len(tok) > 6:
+            spans.append(InlineSpan(text=tok[3:-3], bold=True, italic=True))
+        elif tok.startswith("**") and tok.endswith("**") and len(tok) > 4:
+            # Handle nested *italic* inside **bold** cleanly by stripping inner * pairs
+            inner = re.sub(r"\*([^*]+)\*", r"\1", tok[2:-2])
+            spans.append(InlineSpan(text=inner, bold=True))
+        elif tok.startswith("*") and tok.endswith("*") and len(tok) > 2:
+            spans.append(InlineSpan(text=tok[1:-1], italic=True))
+        elif tok.startswith("`") and tok.endswith("`") and len(tok) > 2:
+            spans.append(InlineSpan(text=tok[1:-1], code=True))
+        elif tok.startswith("[") and "](" in tok and tok.endswith(")"):
+            label, url = tok[1:-1].split("](", 1)
+            spans.append(InlineSpan(text=label, link_url=url))
+        else:
+            spans.append(InlineSpan(text=tok))
+        pos = match.end()
+    if pos < len(text):
+        spans.append(InlineSpan(text=text[pos:]))
+    return spans or [InlineSpan(text="")]
+
+
+def _strip_inline_md(text: str) -> str:
+    return "".join(span.text for span in _parse_inline_md(text))
 
 
 def _pdf_safe(text: str) -> str:
@@ -35,11 +86,33 @@ def _pdf_safe(text: str) -> str:
     return translated.encode("latin-1", errors="replace").decode("latin-1")
 
 
-def _strip_inline_md(text: str) -> str:
-    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
-    text = re.sub(r"\*([^*]+)\*", r"\1", text)
-    text = re.sub(r"`([^`]+)`", r"\1", text)
-    return text
+def _pdf_markdown_text(text: str) -> str:
+    """Convert inline markdown into safe fpdf2 markdown markup (**bold**, --italic--)."""
+    out: list[str] = []
+    for span in _parse_inline_md(text):
+        safe = _pdf_safe(span.text).replace("--", "- -").replace("**", "").replace("__", "")
+        if not safe:
+            continue
+        if span.bold and span.italic:
+            out.append(f"**--{safe}--**")
+        elif span.bold:
+            out.append(f"**{safe}**")
+        elif span.italic:
+            out.append(f"--{safe}--")
+        elif span.link_url:
+            out.append(safe)
+        else:
+            out.append(safe)
+    return "".join(out)
+
+
+def _split_table_row(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in stripped.split("|")]
 
 
 def _export_markdown(req: ExportRequest) -> bytes:
@@ -98,76 +171,245 @@ def _export_json(req: ExportRequest) -> bytes:
     return json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
 
 
+def _set_cell_shading(cell, hex_color: str) -> None:
+    tc_pr = cell._tc.get_or_add_tcPr()
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:fill"), hex_color)
+    tc_pr.append(shd)
+
+
+def _set_paragraph_shading_and_border(p, fill_hex: str, border_hex: str) -> None:
+    p_pr = p._p.get_or_add_pPr()
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), fill_hex)
+    p_pr.append(shd)
+
+    p_bdr = OxmlElement("w:pBdr")
+    left = OxmlElement("w:left")
+    left.set(qn("w:val"), "single")
+    left.set(qn("w:sz"), "18")
+    left.set(qn("w:space"), "8")
+    left.set(qn("w:color"), border_hex)
+    p_bdr.append(left)
+    p_pr.append(p_bdr)
+
+
+def _docx_write_spans(paragraph, text: str, *, base_size_pt: float = 10.5, color: RGBColor | None = None) -> None:
+    ink = color or RGBColor(0x1F, 0x23, 0x28)
+    for span in _parse_inline_md(text):
+        if not span.text:
+            continue
+        run = paragraph.add_run(span.text)
+        run.bold = span.bold
+        run.italic = span.italic
+        run.font.size = Pt(base_size_pt)
+        if span.code:
+            run.font.name = "Courier New"
+            run.font.size = Pt(max(base_size_pt - 1.0, 8.5))
+            run.font.color.rgb = RGBColor(0xA6, 0x3A, 0x05)
+        elif span.link_url:
+            run.underline = True
+            run.font.color.rgb = RGBColor(0xC8, 0x4B, 0x06)
+        else:
+            run.font.name = "Calibri"
+            run.font.color.rgb = ink
+
+
+def _add_formatted_paragraph(
+    doc: DocxDocument,
+    text: str,
+    *,
+    style: str | None = None,
+    space_after: float = 5,
+    left_indent_in: float = 0.0,
+) -> None:
+    p = doc.add_paragraph(style=style)
+    p.paragraph_format.space_before = Pt(0)
+    p.paragraph_format.space_after = Pt(space_after)
+    p.paragraph_format.line_spacing = 1.22
+    if left_indent_in > 0:
+        p.paragraph_format.left_indent = Inches(left_indent_in)
+    _docx_write_spans(p, text)
+
+
+def _add_docx_heading(doc: DocxDocument, text: str, *, level: int) -> None:
+    h = doc.add_heading(level=level)
+    h.paragraph_format.space_before = Pt(12 if level <= 2 else 8)
+    h.paragraph_format.space_after = Pt(4)
+    clean = _strip_inline_md(text)
+    run = h.add_run(clean)
+    run.bold = True
+    run.italic = False
+    run.font.name = "Calibri"
+    if level == 1:
+        run.font.size = Pt(15)
+        run.font.color.rgb = RGBColor(0xF5, 0x63, 0x10)
+    elif level == 2:
+        run.font.size = Pt(13)
+        run.font.color.rgb = RGBColor(0x18, 0x18, 0x1B)
+    else:
+        run.font.size = Pt(11.5)
+        run.font.color.rgb = RGBColor(0x3F, 0x3F, 0x46)
+
+
 def _export_docx(req: ExportRequest) -> bytes:
     doc = DocxDocument()
-    title = doc.add_heading("Enterprise RAG Knowledge Assistant", level=0)
-    if title.runs:
-        title.runs[0].font.color.rgb = RGBColor(0xF5, 0x63, 0x10)
+    for section in doc.sections:
+        section.top_margin = Inches(0.75)
+        section.bottom_margin = Inches(0.75)
+        section.left_margin = Inches(0.8)
+        section.right_margin = Inches(0.8)
+
+    normal_style = doc.styles["Normal"]
+    normal_style.font.name = "Calibri"
+    normal_style.font.size = Pt(10.5)
+    normal_style.font.color.rgb = RGBColor(0x1F, 0x23, 0x28)
+
+    title = doc.add_heading(level=0)
+    title_run = title.add_run("Enterprise RAG Knowledge Assistant")
+    title_run.bold = True
+    title_run.font.name = "Calibri"
+    title_run.font.size = Pt(20)
+    title_run.font.color.rgb = RGBColor(0xF5, 0x63, 0x10)
 
     meta = doc.add_paragraph(
         f"Generated: {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}  |  "
         f"Mode: {req.mode}  |  Source: {req.answer_source}"
     )
+    meta.paragraph_format.space_after = Pt(10)
     if meta.runs:
         meta.runs[0].font.size = Pt(9)
-        meta.runs[0].font.color.rgb = RGBColor(0x58, 0x58, 0x58)
+        meta.runs[0].font.color.rgb = RGBColor(0x58, 0x58, 0x62)
 
-    doc.add_heading("Question", level=1)
-    doc.add_paragraph(req.question.strip())
+    _add_docx_heading(doc, "Question", level=1)
+    q_para = doc.add_paragraph()
+    q_para.paragraph_format.space_before = Pt(4)
+    q_para.paragraph_format.space_after = Pt(10)
+    _set_paragraph_shading_and_border(q_para, "FFF7F2", "F56310")
+    q_run = q_para.add_run(req.question.strip())
+    q_run.font.name = "Calibri"
+    q_run.font.size = Pt(10.5)
+    q_run.font.color.rgb = RGBColor(0x18, 0x18, 0x1B)
 
-    doc.add_heading("Answer", level=1)
+    _add_docx_heading(doc, "Answer", level=1)
+    lines = req.answer.splitlines()
+    i = 0
     in_code = False
     code_lines: list[str] = []
 
-    for raw_line in req.answer.splitlines():
+    def _flush_docx_code() -> None:
+        if not code_lines:
+            return
+        p = doc.add_paragraph()
+        p.paragraph_format.space_before = Pt(4)
+        p.paragraph_format.space_after = Pt(8)
+        _set_paragraph_shading_and_border(p, "F4F4F6", "585858")
+        r = p.add_run("\n".join(code_lines))
+        r.font.name = "Courier New"
+        r.font.size = Pt(9)
+        r.font.color.rgb = RGBColor(0x18, 0x18, 0x1B)
+        code_lines.clear()
+
+    while i < len(lines):
+        raw_line = lines[i]
         stripped = raw_line.strip()
+
         if stripped.startswith("```"):
             if in_code:
-                p = doc.add_paragraph("\n".join(code_lines))
-                if p.runs:
-                    p.runs[0].font.name = "Courier New"
-                    p.runs[0].font.size = Pt(9.5)
-                code_lines = []
+                _flush_docx_code()
                 in_code = False
             else:
                 in_code = True
+            i += 1
             continue
         if in_code:
             code_lines.append(raw_line)
+            i += 1
             continue
-        if not stripped or re.fullmatch(r"-{3,}", stripped):
+
+        if not stripped or re.fullmatch(r"[-_*]{3,}", stripped):
+            i += 1
+            continue
+
+        # Markdown table block
+        if "|" in stripped and i + 1 < len(lines) and _TABLE_SEP_RE.match(lines[i + 1]):
+            headers = _split_table_row(stripped)
+            i += 2
+            rows_data: list[list[str]] = []
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                rows_data.append(_split_table_row(lines[i]))
+                i += 1
+            col_count = max(len(headers), max((len(r) for r in rows_data), default=0), 1)
+            table = doc.add_table(rows=1 + len(rows_data), cols=col_count)
+            table.style = "Table Grid"
+            table.alignment = WD_TABLE_ALIGNMENT.CENTER
+            for col_idx in range(col_count):
+                cell = table.rows[0].cells[col_idx]
+                _set_cell_shading(cell, "FFF3EC")
+                p = cell.paragraphs[0]
+                p.paragraph_format.space_after = Pt(2)
+                val = headers[col_idx] if col_idx < len(headers) else ""
+                run = p.add_run(_strip_inline_md(val))
+                run.bold = True
+                run.font.size = Pt(9.5)
+                run.font.color.rgb = RGBColor(0x18, 0x18, 0x1B)
+            for row_idx, r_data in enumerate(rows_data, start=1):
+                for col_idx in range(col_count):
+                    cell = table.rows[row_idx].cells[col_idx]
+                    p = cell.paragraphs[0]
+                    p.paragraph_format.space_after = Pt(2)
+                    val = r_data[col_idx] if col_idx < len(r_data) else ""
+                    _docx_write_spans(p, val, base_size_pt=9.5)
+            spacer = doc.add_paragraph()
+            spacer.paragraph_format.space_after = Pt(4)
             continue
 
         heading_match = re.match(r"^(#{1,4})\s+(.+)$", stripped)
         if heading_match:
             level = min(len(heading_match.group(1)) + 1, 4)
-            doc.add_heading(_strip_inline_md(heading_match.group(2)), level=level)
+            _add_docx_heading(doc, heading_match.group(2), level=level)
+            i += 1
             continue
 
-        bullet_match = re.match(r"^[-*]\s+(.+)$", stripped)
+        quote_match = re.match(r"^>\s*(.+)$", stripped)
+        if quote_match:
+            qp = doc.add_paragraph()
+            qp.paragraph_format.space_after = Pt(6)
+            _set_paragraph_shading_and_border(qp, "F8F8FA", "F56310")
+            _docx_write_spans(qp, quote_match.group(1))
+            i += 1
+            continue
+
+        bullet_match = re.match(r"^(\s*)([-*+])\s+(.+)$", raw_line)
         if bullet_match:
-            _add_formatted_paragraph(doc, bullet_match.group(1), style="List Bullet")
+            indent_spaces = len(bullet_match.group(1).replace("\t", "    "))
+            style = "List Bullet 2" if indent_spaces >= 2 else "List Bullet"
+            _add_formatted_paragraph(doc, bullet_match.group(3).strip(), style=style, space_after=3)
+            i += 1
             continue
 
-        num_match = re.match(r"^\d+\.\s+(.+)$", stripped)
+        num_match = re.match(r"^(\s*)\d+[.)]\s+(.+)$", raw_line)
         if num_match:
-            _add_formatted_paragraph(doc, num_match.group(1), style="List Number")
+            _add_formatted_paragraph(doc, num_match.group(2).strip(), style="List Number", space_after=3)
+            i += 1
             continue
 
-        _add_formatted_paragraph(doc, stripped)
+        _add_formatted_paragraph(doc, stripped, space_after=6)
+        i += 1
 
-    if in_code and code_lines:
-        p = doc.add_paragraph("\n".join(code_lines))
-        if p.runs:
-            p.runs[0].font.name = "Courier New"
-            p.runs[0].font.size = Pt(9.5)
+    if in_code:
+        _flush_docx_code()
 
     if req.citations:
-        doc.add_heading("Citations", level=1)
+        _add_docx_heading(doc, "Citations", level=1)
         for c in req.citations:
-            doc.add_paragraph(
-                f"[{c.index}] {c.filename} (page {c.page_number}, score {c.score}): {c.excerpt}",
+            _add_formatted_paragraph(
+                doc,
+                f"**[{c.index}] {c.filename}** (page {c.page_number}, score {c.score}): {c.excerpt}",
                 style="List Bullet",
+                space_after=4,
             )
 
     buf = io.BytesIO()
@@ -175,39 +417,84 @@ def _export_docx(req: ExportRequest) -> bytes:
     return buf.getvalue()
 
 
-def _add_formatted_paragraph(doc: DocxDocument, text: str, style: str | None = None) -> None:
-    p = doc.add_paragraph(style=style)
-    parts = re.split(r"(\*\*[^*]+\*\*|`[^`]+`)", text)
-    for part in parts:
-        if not part:
-            continue
-        if part.startswith("**") and part.endswith("**"):
-            run = p.add_run(part[2:-2])
-            run.bold = True
-        elif part.startswith("`") and part.endswith("`"):
-            run = p.add_run(part[1:-1])
-            run.font.name = "Courier New"
-        else:
-            p.add_run(part)
+class _EnterprisePDF(FPDF):
+    def footer(self) -> None:
+        self.set_y(-13)
+        self.set_font("Helvetica", "", 8)
+        self.set_text_color(120, 120, 130)
+        self.cell(
+            0,
+            6,
+            f"Enterprise RAG Knowledge Assistant  |  Page {self.page_no()} of {{nb}}",
+            align="C",
+        )
+
+
+def _safe_multi_cell(
+    pdf: FPDF,
+    width: float,
+    line_h: float,
+    text: str,
+    *,
+    markdown: bool = False,
+    fill: bool = False,
+    x_offset: float = 0.0,
+) -> None:
+    """Render wrapped PDF text safely while resetting X back to LMARGIN."""
+    target_x = pdf.l_margin + x_offset
+    effective_w = max(width - x_offset, 30.0)
+    pdf.set_x(target_x)
+    rendered = _pdf_markdown_text(text) if markdown else _pdf_safe(text)
+    try:
+        pdf.multi_cell(
+            effective_w,
+            line_h,
+            rendered,
+            markdown=markdown,
+            fill=fill,
+            new_x=XPos.LMARGIN,
+            new_y=YPos.NEXT,
+        )
+    except Exception:
+        pdf.set_x(target_x)
+        pdf.multi_cell(
+            effective_w,
+            line_h,
+            _pdf_safe(_strip_inline_md(text)),
+            markdown=False,
+            fill=fill,
+            new_x=XPos.LMARGIN,
+            new_y=YPos.NEXT,
+        )
+    pdf.set_x(pdf.l_margin)
 
 
 def _export_pdf(req: ExportRequest) -> bytes:
-    pdf = FPDF()
-    pdf.set_auto_page_break(auto=True, margin=15)
+    pdf = _EnterprisePDF()
+    pdf.alias_nb_pages()
+    pdf.set_margins(15, 15, 15)
+    pdf.set_auto_page_break(auto=True, margin=18)
     pdf.add_page()
     usable_w = pdf.w - pdf.l_margin - pdf.r_margin
 
     # Header Banner
     pdf.set_fill_color(245, 99, 16)
-    pdf.rect(pdf.l_margin, pdf.t_margin, usable_w, 10, style="F")
-    pdf.set_xy(pdf.l_margin + 3, pdf.t_margin + 2)
-    pdf.set_font("Helvetica", "B", 12)
+    pdf.rect(pdf.l_margin, pdf.t_margin, usable_w, 12, style="F")
+    pdf.set_xy(pdf.l_margin + 4, pdf.t_margin + 2.5)
+    pdf.set_font("Helvetica", "B", 13)
     pdf.set_text_color(255, 255, 255)
-    pdf.cell(usable_w - 6, 6, "Enterprise RAG Knowledge Assistant")
-    pdf.ln(12)
+    pdf.cell(
+        usable_w - 8,
+        7,
+        "Enterprise RAG Knowledge Assistant",
+        new_x=XPos.LMARGIN,
+        new_y=YPos.NEXT,
+    )
+    pdf.ln(3)
 
+    pdf.set_x(pdf.l_margin)
     pdf.set_font("Helvetica", "", 8.5)
-    pdf.set_text_color(90, 90, 96)
+    pdf.set_text_color(90, 90, 98)
     pdf.cell(
         usable_w,
         5,
@@ -220,94 +507,201 @@ def _export_pdf(req: ExportRequest) -> bytes:
     )
     pdf.ln(3)
 
-    # Question
+    # Question Section
+    pdf.set_x(pdf.l_margin)
     pdf.set_font("Helvetica", "B", 11)
     pdf.set_text_color(245, 99, 16)
     pdf.cell(usable_w, 6, "Question", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.set_fill_color(255, 247, 242)
     pdf.set_font("Helvetica", "", 10)
-    pdf.set_text_color(20, 20, 24)
-    pdf.multi_cell(usable_w, 5.5, _pdf_safe(req.question.strip()))
+    pdf.set_text_color(24, 24, 28)
+    q_y_start = pdf.get_y()
+    _safe_multi_cell(pdf, usable_w - 3, 5.6, req.question.strip(), markdown=False, fill=True, x_offset=3)
+    q_y_end = pdf.get_y()
+    pdf.set_fill_color(245, 99, 16)
+    pdf.rect(pdf.l_margin, q_y_start, 1.4, max(q_y_end - q_y_start, 5.6), style="F")
     pdf.ln(4)
 
-    # Answer
+    # Answer Section
+    pdf.set_x(pdf.l_margin)
     pdf.set_font("Helvetica", "B", 11)
     pdf.set_text_color(245, 99, 16)
     pdf.cell(usable_w, 6, "Answer", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
-    pdf.ln(1)
+    pdf.ln(1.5)
 
+    lines = req.answer.splitlines()
+    i = 0
     in_code = False
     code_lines: list[str] = []
 
-    def _flush_code() -> None:
+    def _flush_pdf_code() -> None:
         if not code_lines:
             return
         pdf.set_fill_color(244, 244, 246)
-        pdf.set_font("Courier", "", 8.8)
-        pdf.set_text_color(20, 20, 24)
-        pdf.multi_cell(usable_w, 4.8, _pdf_safe("\n".join(code_lines)), fill=True)
-        pdf.ln(3)
+        pdf.set_font("Courier", "", 8.6)
+        pdf.set_text_color(24, 24, 28)
+        _safe_multi_cell(pdf, usable_w, 4.8, "\n".join(code_lines), markdown=False, fill=True, x_offset=2)
+        pdf.ln(2.5)
         code_lines.clear()
 
-    for raw_line in req.answer.splitlines():
+    while i < len(lines):
+        raw_line = lines[i]
         stripped = raw_line.strip()
+
         if stripped.startswith("```"):
             if in_code:
-                _flush_code()
+                _flush_pdf_code()
                 in_code = False
             else:
                 in_code = True
+            i += 1
             continue
         if in_code:
             code_lines.append(raw_line)
+            i += 1
             continue
+
         if not stripped:
             pdf.ln(2)
+            i += 1
             continue
-        if re.fullmatch(r"-{3,}", stripped):
-            y = pdf.get_y() + 2
-            pdf.set_draw_color(220, 220, 225)
+
+        if re.fullmatch(r"[-_*]{3,}", stripped):
+            pdf.ln(1.5)
+            y = pdf.get_y()
+            pdf.set_draw_color(224, 224, 230)
             pdf.line(pdf.l_margin, y, pdf.l_margin + usable_w, y)
-            pdf.ln(4)
+            pdf.ln(3)
+            i += 1
+            continue
+
+        # Markdown table block
+        if "|" in stripped and i + 1 < len(lines) and _TABLE_SEP_RE.match(lines[i + 1]):
+            headers = _split_table_row(stripped)
+            i += 2
+            rows_data: list[list[str]] = []
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                rows_data.append(_split_table_row(lines[i]))
+                i += 1
+            col_count = max(len(headers), max((len(r) for r in rows_data), default=0), 1)
+            col_w = usable_w / col_count
+            pdf.ln(1.5)
+            pdf.set_font("Helvetica", "", 8.8)
+            pdf.set_text_color(24, 24, 28)
+            with pdf.table(
+                col_widths=[col_w] * col_count,
+                line_height=5.2,
+                padding=2.0,
+            ) as table:
+                hdr_row = table.row()
+                for col_idx in range(col_count):
+                    val = headers[col_idx] if col_idx < len(headers) else ""
+                    hdr_row.cell(_pdf_safe(_strip_inline_md(val)))
+                for r_data in rows_data:
+                    row = table.row()
+                    for col_idx in range(col_count):
+                        val = r_data[col_idx] if col_idx < len(r_data) else ""
+                        row.cell(_pdf_safe(_strip_inline_md(val)))
+            pdf.set_x(pdf.l_margin)
+            pdf.ln(3)
             continue
 
         h_match = re.match(r"^(#{1,4})\s+(.+)$", stripped)
         if h_match:
             lvl = len(h_match.group(1))
-            pdf.ln(2)
-            pdf.set_font("Helvetica", "B", 12 if lvl <= 2 else 10.5)
-            pdf.set_text_color(20, 20, 24)
-            pdf.multi_cell(usable_w, 6, _pdf_safe(_strip_inline_md(h_match.group(2))))
+            pdf.ln(2.5)
+            pdf.set_font("Helvetica", "B", 12.5 if lvl <= 2 else 11)
+            if lvl <= 2:
+                pdf.set_text_color(200, 75, 6)
+            else:
+                pdf.set_text_color(24, 24, 28)
+            _safe_multi_cell(pdf, usable_w, 6.0, _strip_inline_md(h_match.group(2)), markdown=False)
             pdf.ln(1)
+            i += 1
             continue
 
-        b_match = re.match(r"^[-*]\s+(.+)$", stripped)
+        quote_match = re.match(r"^>\s*(.+)$", stripped)
+        if quote_match:
+            pdf.set_fill_color(248, 248, 250)
+            pdf.set_font("Helvetica", "I", 9.8)
+            pdf.set_text_color(55, 55, 65)
+            _safe_multi_cell(pdf, usable_w, 5.4, quote_match.group(1), markdown=False, fill=True, x_offset=4)
+            pdf.ln(1.5)
+            i += 1
+            continue
+
+        b_match = re.match(r"^(\s*)([-*+])\s+(.+)$", raw_line)
         if b_match:
+            indent_spaces = len(b_match.group(1).replace("\t", "    "))
+            indent_mm = 4.0 + min(indent_spaces // 2, 3) * 5.0
+            if pdf.get_y() > pdf.h - pdf.b_margin - 7:
+                pdf.add_page()
+            pdf.set_fill_color(245, 99, 16)
+            pdf.circle(pdf.l_margin + indent_mm - 2.2, pdf.get_y() + 2.5, 0.7, style="F")
             pdf.set_font("Helvetica", "", 10)
-            pdf.set_text_color(25, 25, 30)
-            pdf.multi_cell(usable_w, 5.4, _pdf_safe(f"* {_strip_inline_md(b_match.group(1))}"))
+            pdf.set_text_color(28, 28, 34)
+            _safe_multi_cell(
+                pdf,
+                usable_w,
+                5.4,
+                b_match.group(3).strip(),
+                markdown=True,
+                x_offset=indent_mm + 1.5,
+            )
+            pdf.ln(0.6)
+            i += 1
+            continue
+
+        n_match = re.match(r"^(\s*)(\d+[.)])\s+(.+)$", raw_line)
+        if n_match:
+            indent_spaces = len(n_match.group(1).replace("\t", "    "))
+            indent_mm = min(indent_spaces // 2, 3) * 5.0
+            if pdf.get_y() > pdf.h - pdf.b_margin - 7:
+                pdf.add_page()
+            pdf.set_xy(pdf.l_margin + indent_mm, pdf.get_y())
+            pdf.set_font("Helvetica", "B", 10)
+            pdf.set_text_color(24, 24, 28)
+            y_cur = pdf.get_y()
+            pdf.cell(7, 5.4, _pdf_safe(n_match.group(2)))
+            pdf.set_y(y_cur)
+            pdf.set_font("Helvetica", "", 10)
+            pdf.set_text_color(28, 28, 34)
+            _safe_multi_cell(
+                pdf,
+                usable_w,
+                5.4,
+                n_match.group(3).strip(),
+                markdown=True,
+                x_offset=indent_mm + 7.0,
+            )
+            pdf.ln(0.8)
+            i += 1
             continue
 
         pdf.set_font("Helvetica", "", 10)
-        pdf.set_text_color(25, 25, 30)
-        pdf.multi_cell(usable_w, 5.4, _pdf_safe(_strip_inline_md(stripped)))
+        pdf.set_text_color(28, 28, 34)
+        _safe_multi_cell(pdf, usable_w, 5.5, stripped, markdown=True)
+        pdf.ln(1.0)
+        i += 1
 
     if in_code:
-        _flush_code()
+        _flush_pdf_code()
 
     if req.citations:
         pdf.ln(4)
+        pdf.set_x(pdf.l_margin)
         pdf.set_font("Helvetica", "B", 11)
         pdf.set_text_color(245, 99, 16)
         pdf.cell(usable_w, 6, "Citations", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
         pdf.set_font("Helvetica", "", 9)
         pdf.set_text_color(45, 45, 52)
         for c in req.citations:
-            pdf.multi_cell(
+            _safe_multi_cell(
+                pdf,
                 usable_w,
                 4.8,
-                _pdf_safe(
-                    f"[{c.index}] {c.filename} (page {c.page_number}, score {c.score}): {c.excerpt}"
-                ),
+                f"**[{c.index}] {c.filename}** (page {c.page_number}, score {c.score}): {c.excerpt}",
+                markdown=True,
             )
             pdf.ln(1)
 

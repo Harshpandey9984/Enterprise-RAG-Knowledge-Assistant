@@ -78,3 +78,48 @@ def test_strip_export_command_clauses_removes_file_directives_safely() -> None:
     )
     assert strip_export_command_clauses("What is a PDF?") == "What is a PDF?"
     assert strip_export_command_clauses("convert it to pdf") == "convert it to pdf"
+
+
+def test_export_pdf_and_docx_handle_bullets_italics_and_tables_cleanly(
+    test_client: TestClient,
+) -> None:
+    import pypdf
+
+    rich_answer = (
+        "Here is a detailed comparison:\n\n"
+        "### 1. Cristiano Ronaldo\n"
+        "* **Nationality:** Portuguese\n"
+        "* **Born:** February 5, 1985\n"
+        "  * **Honors:** 5x Ballon d'Or\n\n"
+        "### 2. Ronaldo Nazario\n"
+        '* **Overview:** Widely nicknamed *"El Fenomeno"*.\n\n'
+        "| Player | World Cups | Ballon d'Or |\n"
+        "| --- | --- | --- |\n"
+        "| Cristiano Ronaldo | 0 | 5 |\n"
+        "| Ronaldo Nazario | 2 | 2 |\n"
+    )
+    payload = {
+        "question": "ronaldo",
+        "answer": rich_answer,
+        "answer_source": "general_llm",
+        "mode": "hybrid_rerank",
+        "citations": [],
+    }
+
+    pdf_res = test_client.post("/api/v1/export", json={**payload, "format": "pdf"})
+    assert pdf_res.status_code == 200
+    reader = pypdf.PdfReader(io.BytesIO(pdf_res.content))
+    extracted = "\n".join(page.extract_text() or "" for page in reader.pages)
+    assert "Nationality: Portuguese" in extracted
+    assert "February 5, 1985" in extracted
+    assert "El Fenomeno" in extracted
+    assert '*"El Fenomeno"*' not in extracted
+
+    docx_res = test_client.post("/api/v1/export", json={**payload, "format": "docx"})
+    assert docx_res.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(docx_res.content)) as zf:
+        xml = zf.read("word/document.xml").decode("utf-8")
+        assert "El Fenomeno" in xml
+        assert "*&quot;El Fenomeno&quot;*" not in xml
+        assert "Cristiano Ronaldo" in xml
+        assert "<w:tbl>" in xml

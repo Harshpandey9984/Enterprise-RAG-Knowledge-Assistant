@@ -242,7 +242,7 @@ class GeminiLLMClient:
             role = "model" if msg["role"] == "assistant" else "user"
             contents.append({"role": role, "parts": [{"text": msg["content"]}]})
         gen_cfg: dict[str, object] = {
-            "maxOutputTokens": max(self._max_tokens, 4096),
+            "maxOutputTokens": max(self._max_tokens, 8192),
             "temperature": self._temperature,
         }
         if disable_thinking:

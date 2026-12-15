@@ -42,7 +42,7 @@ def build_query_cache_key(
 ) -> str:
     normalized_query = " ".join(query.strip().lower().split())
     doc_scope = ",".join(sorted(document_ids)) if document_ids else "*"
-    raw = f"p2|v{corpus_version}|{mode}|{top_k}|{doc_scope}|gf={int(general_fallback)}|{normalized_query}"
+    raw = f"p3|v{corpus_version}|{mode}|{top_k}|{doc_scope}|gf={int(general_fallback)}|{normalized_query}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
     return f"rag:v{corpus_version}:q:{digest}"
 

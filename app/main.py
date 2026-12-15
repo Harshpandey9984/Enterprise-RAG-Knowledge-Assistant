@@ -12,13 +12,14 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.deps import AppContainer
-from app.api.routes import documents, health, query
+from app.api.routes import chats, documents, health, query
 from app.api.routes import eval as eval_routes
 from app.api.routes import export as export_routes
 from app.cache.redis_cache import CacheBackend, InMemoryCacheBackend, RedisCacheBackend
 from app.core.config import Settings, get_settings
 from app.core.exceptions import RagError
 from app.core.logging import configure_logging, request_id_ctx
+from app.db.chat_repository import ChatRepository, InMemoryChatRepository
 from app.db.repository import (
     InMemoryVectorFTSRepository,
     VectorFTSRepository,
@@ -41,11 +42,13 @@ def build_container(
     settings: Settings,
     *,
     repository: VectorFTSRepository | None = None,
+    chat_repository: ChatRepository | None = None,
     cache: CacheBackend | None = None,
     embedder: EmbeddingProvider | None = None,
     reranker: RerankerProvider | None = None,
     llm: LLMClient | None = None,
 ) -> AppContainer:
+    session_factory = None
     if repository is None:
         if settings.app_env == "test":
             repository = InMemoryVectorFTSRepository()
@@ -57,6 +60,14 @@ def build_container(
             init_database(engine)
             session_factory = create_session_factory(engine)
             repository = PostgresVectorFTSRepository(session_factory)
+
+    if chat_repository is None:
+        if settings.app_env == "test" or session_factory is None:
+            chat_repository = InMemoryChatRepository()
+        else:
+            from app.db.postgres_chat_repository import PostgresChatRepository
+
+            chat_repository = PostgresChatRepository(session_factory)
 
     if cache is None:
         if settings.app_env == "test":
@@ -127,6 +138,7 @@ def build_container(
         ingestion_service=ingestion_service,
         rag_service=rag_service,
         eval_runner=eval_runner,
+        chat_repository=chat_repository,
     )
 
 
@@ -193,6 +205,7 @@ def create_app(
     app.include_router(health.router)
     app.include_router(documents.router, prefix=resolved_settings.api_prefix)
     app.include_router(query.router, prefix=resolved_settings.api_prefix)
+    app.include_router(chats.router, prefix=resolved_settings.api_prefix)
     app.include_router(eval_routes.router, prefix=resolved_settings.api_prefix)
     app.include_router(export_routes.router, prefix=resolved_settings.api_prefix)
 

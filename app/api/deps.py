@@ -6,6 +6,7 @@ from fastapi import Request
 
 from app.cache.redis_cache import CacheBackend
 from app.core.config import Settings
+from app.db.chat_repository import ChatRepository
 from app.db.repository import VectorFTSRepository
 from app.eval.runner import EvaluationRunner
 from app.generation.llm import LLMClient
@@ -32,6 +33,7 @@ class AppContainer:
     ingestion_service: IngestionService
     rag_service: RagService
     eval_runner: EvaluationRunner
+    chat_repository: ChatRepository
 
 
 def get_container(request: Request) -> AppContainer:
