@@ -151,7 +151,7 @@ def test_export_full_conversation_turns_to_pdf_docx_and_json(test_client: TestCl
 
     pdf_res = test_client.post("/api/v1/export", json=payload)
     assert pdf_res.status_code == 200
-    assert "rag-conversation.pdf" in pdf_res.headers["content-disposition"]
+    assert "akshay-kumar-career-box-office.pdf" in pdf_res.headers["content-disposition"]
     reader = pypdf.PdfReader(io.BytesIO(pdf_res.content))
     txt = "\n".join(p.extract_text() or "" for p in reader.pages)
     assert "PART 1 OF 2" in txt
@@ -163,7 +163,23 @@ def test_export_full_conversation_turns_to_pdf_docx_and_json(test_client: TestCl
 
     docx_res = test_client.post("/api/v1/export", json={**payload, "format": "docx"})
     assert docx_res.status_code == 200
-    assert "rag-conversation.docx" in docx_res.headers["content-disposition"]
+    assert "akshay-kumar-career-box-office.docx" in docx_res.headers["content-disposition"]
+
+    part_res = test_client.post(
+        "/api/v1/export",
+        json={
+            "title": "LangChain and LangGraph",
+            "part_number": 2,
+            "question": "Real life usage",
+            "answer": "LangChain and LangGraph power production support agents.",
+            "answer_source": "general_llm",
+            "mode": "hybrid_rerank",
+            "citations": [],
+            "format": "pdf",
+        },
+    )
+    assert part_res.status_code == 200
+    assert "langchain-and-langgraph-part-2.pdf" in part_res.headers["content-disposition"]
     with zipfile.ZipFile(io.BytesIO(docx_res.content)) as zf:
         xml = zf.read("word/document.xml").decode("utf-8")
         assert "PART 1 OF 2" in xml

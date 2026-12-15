@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import AsyncIterator
 from functools import partial
@@ -39,6 +40,12 @@ def _format_sse(event: str, data: dict) -> str:
 
 class RagService:
     """End-to-end Enterprise RAG orchestrator with guardrails, Redis cache, hybrid retrieval, and SSE."""
+
+    _DOC_INTENT_RE = re.compile(
+        r"\b(doc|docs|document|documents|pdf|file|files|uploaded|attachment|policy|runbook|sla|handbook|report|syllabus)\b",
+        re.IGNORECASE,
+    )
+    _CITE_MARKER_RE = re.compile(r"\[\d+\]")
 
     def __init__(
         self,
@@ -103,6 +110,44 @@ class RagService:
 
         return working
 
+    def _build_retrieval_query(self, question: str, history: list[dict[str, str]]) -> str:
+        """Anchor short follow-ups with the primary conversation topic so unrelated docs don't hijack."""
+        if not history or len(question.split()) > 10:
+            return question
+        user_turns = [
+            strip_export_command_clauses(m["content"]).strip()
+            for m in history
+            if m.get("role") == "user" and m.get("content", "").strip()
+        ]
+        if not user_turns:
+            return question
+        anchor = user_turns[0][:140]
+        latest = user_turns[-1][:140]
+        parts = [anchor]
+        if latest != anchor:
+            parts.append(latest)
+        parts.append(question)
+        return " ".join(parts)
+
+    def _compute_rag_threshold(
+        self,
+        *,
+        question: str,
+        use_hybrid_chat: bool,
+        document_ids: list[str] | None,
+        history: list[dict[str, str]],
+    ) -> float:
+        if not (use_hybrid_chat and not document_ids):
+            return self._settings.min_relevance_score
+        if history:
+            prior_assistant_has_cites = any(
+                m.get("role") == "assistant" and bool(self._CITE_MARKER_RE.search(m.get("content", "")))
+                for m in history
+            )
+            if not prior_assistant_has_cites and not self._DOC_INTENT_RE.search(question):
+                return max(self._settings.min_relevance_score, 0.50)
+        return max(self._settings.min_relevance_score, 0.25)
+
     def _sanitize_history(self, history: list[ChatTurn]) -> list[dict[str, str]]:
         messages: list[dict[str, str]] = []
         for turn in history:
@@ -137,10 +182,11 @@ class RagService:
                 resp.latency.total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
                 return resp
 
+        retrieval_query = self._build_retrieval_query(model_question, safe_history)
         retrieval_res = await anyio.to_thread.run_sync(
             partial(
                 self._retrieval.retrieve,
-                model_question,
+                retrieval_query,
                 mode=request.mode,
                 top_k=request.top_k,
                 document_ids=request.document_ids,
@@ -149,10 +195,11 @@ class RagService:
 
         chunks = retrieval_res.chunks
         use_hybrid_chat = request.general_fallback and self._llm.supports_general_chat
-        rag_threshold = (
-            max(self._settings.min_relevance_score, 0.25)
-            if (use_hybrid_chat and not request.document_ids)
-            else self._settings.min_relevance_score
+        rag_threshold = self._compute_rag_threshold(
+            question=model_question,
+            use_hybrid_chat=use_hybrid_chat,
+            document_ids=request.document_ids,
+            history=safe_history,
         )
         if not chunks or chunks[0].final_score < rag_threshold:
             if request.general_fallback:
@@ -328,10 +375,11 @@ class RagService:
                 yield _format_sse("done", resp.model_dump(mode="json"))
                 return
 
+        retrieval_query = self._build_retrieval_query(model_question, safe_history)
         retrieval_res = await anyio.to_thread.run_sync(
             partial(
                 self._retrieval.retrieve,
-                model_question,
+                retrieval_query,
                 mode=request.mode,
                 top_k=request.top_k,
                 document_ids=request.document_ids,
@@ -339,10 +387,11 @@ class RagService:
         )
         chunks = retrieval_res.chunks
         use_hybrid_chat = request.general_fallback and self._llm.supports_general_chat
-        rag_threshold = (
-            max(self._settings.min_relevance_score, 0.25)
-            if (use_hybrid_chat and not request.document_ids)
-            else self._settings.min_relevance_score
+        rag_threshold = self._compute_rag_threshold(
+            question=model_question,
+            use_hybrid_chat=use_hybrid_chat,
+            document_ids=request.document_ids,
+            history=safe_history,
         )
 
         if not chunks or chunks[0].final_score < rag_threshold:

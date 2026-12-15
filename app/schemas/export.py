@@ -27,6 +27,7 @@ class ExportRequest(BaseModel):
     question: str | None = Field(default=None, min_length=1, max_length=16000)
     answer: str | None = Field(default=None, min_length=1, max_length=100000)
     title: str | None = Field(default=None, max_length=256)
+    part_number: int | None = Field(default=None, ge=1, le=200)
     turns: list[ExportTurn] = Field(default_factory=list, max_length=100)
     format: ExportFormat = ExportFormat.PDF
     answer_source: str = "rag"

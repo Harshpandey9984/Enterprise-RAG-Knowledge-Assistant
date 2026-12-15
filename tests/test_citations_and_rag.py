@@ -99,3 +99,40 @@ def test_rag_general_fallback_answers_without_uploaded_docs() -> None:
     assert data["answer_source"] == "general_llm"
     assert data["citations"] == []
     assert "Reciprocal Rank Fusion" in data["answer"]
+
+
+def test_followup_in_general_chat_is_not_hijacked_by_incidental_doc_overlap() -> None:
+    client, _repo, _cache = make_test_client(
+        llm=ScriptedLLM("LangChain and LangGraph power multi-agent support and RAG workflows.")
+    )
+    client.post(
+        "/api/v1/documents",
+        files={
+            "file": (
+                "syllabus.txt",
+                b"Unit V Recent advances in Pattern Recognition, SVMs, Neuro-fuzzy techniques, and real-life examples.",
+                "text/plain",
+            )
+        },
+    )
+    resp = client.post(
+        "/api/v1/query",
+        json={
+            "question": "Real life usage",
+            "mode": "hybrid_rerank",
+            "general_fallback": True,
+            "history": [
+                {"role": "user", "content": "Explain LangChain and LangGraph"},
+                {
+                    "role": "assistant",
+                    "content": "LangChain builds LLM chains while LangGraph orchestrates stateful agent graphs.",
+                },
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["answer_source"] == "general_llm"
+    assert data["grounded"] is False
+    assert data["citations"] == []
+    assert "LangChain" in data["answer"]

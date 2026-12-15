@@ -15,6 +15,7 @@ from fpdf import FPDF
 from fpdf.enums import TableCellFillMode, XPos, YPos
 from fpdf.fonts import FontFace
 
+from app.generation.prompts import strip_export_command_clauses
 from app.schemas.export import ExportFormat, ExportRequest, ExportTurn
 
 _LATIN1_MAP = str.maketrans(
@@ -839,12 +840,39 @@ _FORMAT_META: dict[ExportFormat, tuple[str, str]] = {
 }
 
 
+def build_export_filename(
+    *,
+    title: str | None,
+    question: str,
+    ext: str,
+    part_number: int | None = None,
+    is_multi: bool = False,
+) -> str:
+    """Create a clean device-friendly filename derived from the conversation topic."""
+    raw = (title or "").strip() or strip_export_command_clauses(question).strip()
+    raw = strip_export_command_clauses(raw).strip()
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", raw).strip("-").lower()
+    if len(slug) > 56:
+        slug = slug[:56].rstrip("-")
+    if not slug:
+        slug = "rag-conversation" if is_multi else "rag-response"
+    if part_number is not None and part_number >= 1 and not is_multi:
+        slug = f"{slug}-part-{part_number}"
+    return f"{slug}.{ext}"
+
+
 def export_response(req: ExportRequest) -> tuple[bytes, str, str]:
     """Render a single turn or full multi-turn conversation into PDF, Word (.docx), MD, TXT, or JSON."""
     turns = req.resolved_turns()
     media_type, ext = _FORMAT_META[req.format]
-    prefix = "rag-conversation" if len(turns) > 1 else "rag-response"
-    filename = f"{prefix}.{ext}"
+    is_multi = len(turns) > 1
+    filename = build_export_filename(
+        title=req.title,
+        question=turns[0].question,
+        ext=ext,
+        part_number=req.part_number,
+        is_multi=is_multi,
+    )
     if req.format == ExportFormat.PDF:
         data = _export_pdf(req, turns)
     elif req.format == ExportFormat.DOCX:

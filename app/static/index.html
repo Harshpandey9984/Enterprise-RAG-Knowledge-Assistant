@@ -1874,25 +1874,41 @@
     }
 
     function buildExportRequestBody(scopeValue, fmt) {
+      const convTitle = activeSessionTitle !== 'New Research Chat'
+        ? activeSessionTitle
+        : (orderedTurnIds.length && turnPayloads[orderedTurnIds[0]] ? turnPayloads[orderedTurnIds[0]].question.slice(0, 80) : null);
       if (scopeValue === 'all') {
         const turns = orderedTurnIds.map(id => turnPayloads[id]).filter(Boolean);
         if (!turns.length) return null;
         return {
-          title: activeSessionTitle !== 'New Research Chat' ? activeSessionTitle : turns[0].question.slice(0, 80),
+          title: convTitle,
           turns,
           format: fmt,
         };
       }
       const single = turnPayloads[scopeValue];
       if (!single) return null;
-      return { ...single, format: fmt };
+      const partIdx = orderedTurnIds.indexOf(scopeValue);
+      return {
+        ...single,
+        title: convTitle,
+        part_number: orderedTurnIds.length > 1 && partIdx >= 0 ? partIdx + 1 : null,
+        format: fmt,
+      };
+    }
+
+    function parseFilenameFromHeader(headerVal, fallbackName) {
+      if (!headerVal) return fallbackName;
+      const m = headerVal.match(/filename\*?=(?:UTF-8'')?"?([^";\n]+)"?/i);
+      return m && m[1] ? m[1].trim() : fallbackName;
     }
 
     async function downloadExport(scopeValue, fmt, triggerBtn = null, autoTriggered = false, statusEl = null) {
       const bodyObj = buildExportRequestBody(scopeValue, fmt);
       if (!bodyObj) return;
-      const isWhole = scopeValue === 'all' && (bodyObj.turns || []).length > 1;
-      const downloadName = isWhole ? `rag-conversation.${fmt}` : `rag-response.${fmt}`;
+      const rawTopic = (bodyObj.title || bodyObj.question || 'rag-response').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 56);
+      const fallbackPrefix = rawTopic ? (bodyObj.part_number ? `${rawTopic}-part-${bodyObj.part_number}` : rawTopic) : 'rag-response';
+      const fallbackName = `${fallbackPrefix}.${fmt}`;
       const origText = triggerBtn ? triggerBtn.textContent : '';
       if (triggerBtn) {
         triggerBtn.disabled = true;
@@ -1905,6 +1921,7 @@
           body: JSON.stringify(bodyObj),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const downloadName = parseFilenameFromHeader(res.headers.get('Content-Disposition'), fallbackName);
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
