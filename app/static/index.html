@@ -215,6 +215,37 @@
       background: var(--orange-glow-soft);
     }
 
+    .theme-switch {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      gap: 2px;
+    }
+
+    .theme-opt {
+      border: none;
+      border-radius: 999px;
+      background: transparent;
+      color: var(--muted);
+      font-family: var(--font-sans);
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 4px 10px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transition: all 0.16s ease;
+    }
+    .theme-opt:hover { color: var(--white); }
+    .theme-opt.active {
+      background: var(--orange);
+      color: #FFFFFF;
+    }
+
     /* Compact Pipeline Telemetry Strip */
     .pipeline-bar {
       margin-top: 10px;
@@ -1201,6 +1232,17 @@
       }
     }
   </style>
+  <script>
+    (function() {
+      var saved = localStorage.getItem('rag_theme');
+      if (!saved && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+        saved = 'light';
+      }
+      if (saved === 'light') {
+        document.documentElement.setAttribute('data-theme', 'light');
+      }
+    })();
+  </script>
 </head>
 <body>
   <div class="shell">
@@ -1225,7 +1267,10 @@
         <span class="pill" id="llmPill">LLM: Checking</span>
         <span class="pill live" id="versionPill">Corpus v1</span>
         <span class="pill" id="chunksPill">0 chunks</span>
-        <button class="ghost-btn" id="themeToggleBtn" type="button" title="Switch between Warm Paper Light and Minimal Dark">☀ Paper</button>
+        <div class="theme-switch" role="group" aria-label="Color theme toggle">
+          <button class="theme-opt" id="themeLightBtn" type="button" aria-pressed="false" title="Switch to Light mode">☀ Light</button>
+          <button class="theme-opt active" id="themeDarkBtn" type="button" aria-pressed="true" title="Switch to Dark mode">☾ Dark</button>
+        </div>
         <button class="ghost-btn" id="evalBtn" type="button">Eval</button>
       </div>
     </header>
@@ -2467,24 +2512,28 @@
     const workspaceGrid = document.getElementById('workspaceGrid');
     const toggleSidebarBtn = document.getElementById('toggleSidebarBtn');
     const sidebarToggleLabel = document.getElementById('sidebarToggleLabel');
-    const themeToggleBtn = document.getElementById('themeToggleBtn');
+    const themeLightBtn = document.getElementById('themeLightBtn');
+    const themeDarkBtn = document.getElementById('themeDarkBtn');
 
     function applyTheme(theme) {
-      if (theme === 'light') {
+      const isLight = theme === 'light';
+      if (isLight) {
         document.documentElement.setAttribute('data-theme', 'light');
-        themeToggleBtn.textContent = '☾ Slate';
       } else {
         document.documentElement.removeAttribute('data-theme');
-        themeToggleBtn.textContent = '☀ Paper';
       }
-      localStorage.setItem('rag_theme', theme);
+      themeLightBtn.classList.toggle('active', isLight);
+      themeDarkBtn.classList.toggle('active', !isLight);
+      themeLightBtn.setAttribute('aria-pressed', String(isLight));
+      themeDarkBtn.setAttribute('aria-pressed', String(!isLight));
+      localStorage.setItem('rag_theme', isLight ? 'light' : 'dark');
     }
 
-    applyTheme(localStorage.getItem('rag_theme') || 'dark');
-    themeToggleBtn.addEventListener('click', () => {
-      const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
-      applyTheme(next);
-    });
+    const initialTheme = localStorage.getItem('rag_theme')
+      || (document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark');
+    applyTheme(initialTheme);
+    themeLightBtn.addEventListener('click', () => applyTheme('light'));
+    themeDarkBtn.addEventListener('click', () => applyTheme('dark'));
 
     toggleSidebarBtn.addEventListener('click', () => {
       const isFocus = workspaceGrid.classList.toggle('focus-mode');
